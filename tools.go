@@ -276,6 +276,19 @@ func (p *Procs) get(id string) (*proc, error) {
 	return nil, fmt.Errorf("no process %q", id)
 }
 
+// KillAll ends every process still running, on app exit.
+func (p *Procs) KillAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pr := range p.m {
+		select {
+		case <-pr.done:
+		default:
+			killTree(pr.cmd.Process)
+		}
+	}
+}
+
 func (p *Procs) Kill(id string) error {
 	pr, err := p.get(id)
 	if err != nil {
@@ -436,6 +449,7 @@ func grepFiles(ctx context.Context, cfg *Config, root, pattern, include string) 
 			args = append(args, "-g", include)
 		}
 		c := exec.CommandContext(ctx, rg, append(args, "-e", pattern, "--", ".")...)
+		hideWindow(c)
 		c.Dir = root
 		b, err := c.Output()
 		var ee *exec.ExitError

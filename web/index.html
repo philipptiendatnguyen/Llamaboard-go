@@ -13,7 +13,7 @@
 <header id="strip" aria-label="Telemetry">
   <button id="tg-left" class="ic" aria-label="Toggle sessions and files (Ctrl+B)"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM6 3v10"/></svg></button>
   <div id="tele" aria-live="off">
-    <span id="t-dot" class="dot"></span><button id="t-model" class="txt" title="Model">—</button>
+    <span id="t-dot" class="dot"></span><span id="t-launch" class="muted ell"></span><button id="t-model" class="txt" title="Model">—</button>
     <span><i>slot</i><b id="t-slot">—</b></span>
     <span><i>prompt</i><b id="t-ptps">—</b></span>
     <span><i>gen</i><b id="t-gtps">—</b></span>
@@ -35,7 +35,7 @@
       <input id="filter" class="pad-x" placeholder="Filter" aria-label="Filter sessions">
       <ul id="sessions" class="list"></ul>
     </section>
-    <section data-pane="files" class="scroll" hidden><ul id="tree" class="list"></ul></section>
+    <section data-pane="files" class="scroll" hidden><div class="row pad"><button id="open-folder" class="grow" hidden>Open folder</button></div><ul id="tree" class="list"></ul></section>
   </aside>
   <div class="split" data-split="left" role="separator" aria-orientation="vertical" tabindex="0"></div>
 
@@ -47,6 +47,12 @@
       <select id="mode" aria-label="Permission mode"><option>plan</option><option selected>ask</option><option>auto</option><option>restricted</option></select>
       <button id="btn-engine">Engine</button>
     </div>
+    <section id="setup" class="pad" aria-label="Server setup" hidden>
+      <strong>Connect a model server</strong>
+      <p id="setup-msg" class="muted"></p>
+      <div class="row wrap"><button id="pick-bin" type="button" hidden>Pick llama-server</button><button id="pick-dir" type="button" hidden>Pick models folder</button><button id="setup-retry" type="button">Retry</button><button id="get-llama" type="button">Get llama.cpp</button></div>
+      <form id="setup-form" class="row"><input id="setup-url" class="grow mono" placeholder="http://127.0.0.1:8080" aria-label="Server URL" required><button>Connect URL</button></form>
+    </section>
     <div id="chat" class="scroll" role="log"></div>
     <div id="lanes"></div>
     <div id="prompts"></div>

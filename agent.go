@@ -410,6 +410,15 @@ type Bus struct {
 
 func NewBus() *Bus { return &Bus{subs: map[chan []byte]bool{}} }
 
+// Subscribe delivers events until the returned cancel is called or the reader falls behind.
+func (b *Bus) Subscribe() (<-chan []byte, func()) {
+	c := make(chan []byte, 512)
+	b.mu.Lock()
+	b.subs[c] = true
+	b.mu.Unlock()
+	return c, func() { b.mu.Lock(); delete(b.subs, c); b.mu.Unlock() }
+}
+
 func (b *Bus) Count() int { b.mu.Lock(); defer b.mu.Unlock(); return len(b.subs) }
 
 // Emit never blocks the agent: a client that falls behind is dropped and reconnects.
@@ -522,6 +531,9 @@ func (rt *Runtime) Running(id string) bool {
 	defer rt.mu.Unlock()
 	return rt.runs[id] != nil
 }
+
+// AnyRunning reports whether any session is mid-turn.
+func (rt *Runtime) AnyRunning() bool { rt.mu.Lock(); defer rt.mu.Unlock(); return len(rt.runs) > 0 }
 
 func (rt *Runtime) CtxUsed() int { rt.mu.Lock(); defer rt.mu.Unlock(); return rt.ctxUsed }
 
@@ -883,6 +895,9 @@ func (rt *Runtime) complete(ctx context.Context, msgs []map[string]any, tools []
 		req["tools"] = tools
 	}
 	m := &Msg{Role: "assistant"}
+	if rt.srv.up.routedModel() == "" {
+		rt.srv.up.Info() // learn a router's loaded model; errors surface on the request below
+	}
 	res, err := rt.srv.up.do(ctx, "POST", "/v1/chat/completions", req)
 	if err != nil {
 		return m, err

@@ -1,6 +1,7 @@
 // Shared state, API access, event stream, layout and keyboard handling.
 import { initChat, renderChat, onDelta, onMsg, onStatus, addPrompt, resolvePrompt, onAgent, send, stopRun, loadInput } from './chat.js';
 import { initIDE, loadDiff, loadTree, renderTodos, onTerm, loadContext, diffStep, onTool } from './ide.js';
+import { inWindow, bridge, onLaunch, initDesktop } from './desktop.js';
 import { initPanels, onTelemetry, runSlash, openPalette, renderServer } from './panels.js';
 
 export const $ = id => document.getElementById(id);
@@ -156,6 +157,7 @@ export async function ensureSession() {
 async function handle(ev) {
   const { s, type, data } = ev;
   if (type === 'telemetry') return onTelemetry(data);
+  if (type === 'launch') return onLaunch(data);
   if (s !== (state.sess?.id || '')) { // '' = terminal output before a session exists
     if (type === 'status') refreshSessions();
     if (type === 'approval' || type === 'ask') toast('Another session is waiting for you: ' + (state.sessions.find(x => x.id === s)?.title || s));
@@ -180,6 +182,7 @@ async function handle(ev) {
 
 // EventSource cannot send an Authorization header, so the stream is read with fetch.
 async function events() {
+  if (inWindow) return bridge(ev => handle(ev).catch(toast));
   for (let wait = 500; ; wait = Math.min(wait * 2, 10000)) {
     try {
       const reader = (await raw('/api/events')).body.pipeThrough(new TextDecoderStream()).getReader();
@@ -294,15 +297,17 @@ async function boot() {
   $('mode').onchange = guard(async () => {
     if (state.sess) { await api('/api/sessions/' + state.sess.id, { mode: $('mode').value }, 'PATCH'); state.sess.mode = $('mode').value; }
   });
-  $('btn-engine').onclick = () => { toggleRail('right', true); showTab('right', 'engine'); };
+  $('btn-engine').onclick = () => { toggleRail('right', true); showTab('right', 'engine'); refreshState(); };
+  document.querySelector('[data-tab="engine"]').addEventListener('click', () => refreshState());
   $('modal-close').onclick = () => $('modal').close();
   await refreshState();
   await refreshSessions();
   const last = localStorage.getItem('session');
   if (state.sessions.some(s => s.id === last)) await openSession(last);
   else { await loadTree(); renderChat(); }
-  events();
-  if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (inWindow) await events(); else events();
+  initDesktop();
+  if (!inWindow && 'serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 
 export { send, runSlash };

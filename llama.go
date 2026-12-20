@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,11 +55,12 @@ func loadConfig(path string) (*Config, error) {
 
 // Upstream is the active llama-server.
 type Upstream struct {
-	mu   sync.RWMutex
-	base *url.URL
-	key  string
-	http *http.Client
-	last Timings
+	mu     sync.RWMutex
+	base   *url.URL
+	key    string
+	http   *http.Client
+	last   Timings
+	routed string // loaded model of a router, sent with requests that name none
 }
 
 type Timings struct {
@@ -83,7 +85,7 @@ func (u *Upstream) Set(raw, key string) error {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.base, u.key, u.last = p, key, Timings{}
+	u.base, u.key, u.last, u.routed = p, key, Timings{}, ""
 	return nil
 }
 
@@ -91,6 +93,30 @@ func (u *Upstream) get() (*url.URL, string) {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
 	return u.base, u.key
+}
+
+func (u *Upstream) routedModel() string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.routed
+}
+
+// query names the router's loaded model for the GET endpoints that need one.
+func (u *Upstream) query() string {
+	if m := u.routedModel(); m != "" {
+		// autoload=false: polling must not undo the user's Unload.
+		return "?autoload=false&model=" + url.QueryEscape(m)
+	}
+	return ""
+}
+
+// addModel fills in "model" where a router needs it and the caller gave none.
+func (u *Upstream) addModel(path string, body map[string]any) {
+	if m := u.routedModel(); m != "" && !strings.HasPrefix(path, "/models") {
+		if v, ok := body["model"]; !ok || v == "" {
+			body["model"] = m
+		}
+	}
 }
 
 func (u *Upstream) URL() string { b, _ := u.get(); return b.Redacted() }
@@ -128,6 +154,9 @@ func (u *Upstream) Proxy(prefix string) http.Handler {
 		path := strings.TrimPrefix(r.URL.Path, prefix)
 		for _, a := range proxied {
 			if a == path {
+				if u.routedModel() != "" {
+					u.routeRequest(path, r)
+				}
 				rp.ServeHTTP(w, r)
 				return
 			}
@@ -136,9 +165,34 @@ func (u *Upstream) Proxy(prefix string) http.Handler {
 	})
 }
 
+// routeRequest adds the loaded model to a proxied request, leaving non-JSON bodies alone.
+func (u *Upstream) routeRequest(path string, r *http.Request) {
+	switch {
+	case r.Method == "GET" && (path == "/props" || path == "/slots" || path == "/metrics"):
+		if q := r.URL.Query(); q.Get("model") == "" {
+			q.Set("model", u.routedModel())
+			q.Set("autoload", "false")
+			r.URL.RawQuery = q.Encode()
+		}
+	case r.Method == "POST":
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+		var body map[string]any
+		if err == nil && json.Unmarshal(raw, &body) == nil && body != nil {
+			u.addModel(path, body)
+			if b, err := json.Marshal(body); err == nil {
+				raw = b
+			}
+		}
+		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(raw)), int64(len(raw))
+	}
+}
+
 func (u *Upstream) do(ctx context.Context, method, path string, in any) (*http.Response, error) {
 	base, key := u.get()
 	var rd io.Reader
+	if m, ok := in.(map[string]any); ok {
+		u.addModel(path, m)
+	}
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
@@ -196,7 +250,7 @@ func (u *Upstream) Info() (ServerInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	info := ServerInfo{Mode: "single", NCtx: 4096}
-	var props struct {
+	type props struct {
 		Role     string `json:"role"`
 		Alias    string `json:"model_alias"`
 		Slots    int    `json:"total_slots"`
@@ -206,15 +260,10 @@ func (u *Upstream) Info() (ServerInfo, error) {
 		} `json:"default_generation_settings"`
 		Modalities struct{ Vision, Audio bool } `json:"modalities"`
 	}
-	if err := u.JSON(ctx, "GET", "/props", nil, &props); err != nil {
+	var p props
+	if err := u.JSON(ctx, "GET", "/props", nil, &p); err != nil {
 		return info, err
 	}
-	info.Model, info.Slots = props.Alias, props.Slots
-	info.Vision, info.Audio = props.Modalities.Vision, props.Modalities.Audio
-	if props.Defaults.NCtx > 0 {
-		info.NCtx = props.Defaults.NCtx
-	}
-	info.Details = map[string]any{"build": props.Build}
 	var models struct {
 		Data []struct {
 			ID     string `json:"id"`
@@ -223,19 +272,48 @@ func (u *Upstream) Info() (ServerInfo, error) {
 			} `json:"status"`
 		} `json:"data"`
 	}
+	loaded := ""
 	if err := u.JSON(ctx, "GET", "/models", nil, &models); err == nil {
 		for _, m := range models.Data {
 			e := ModelEntry{ID: m.ID, Status: "loaded"}
 			if m.Status != nil {
 				info.Mode, e.Status = "router", m.Status.Value
+				if e.Status == "loaded" {
+					loaded = m.ID
+				}
 			}
 			info.Models = append(info.Models, e)
 		}
 	}
-	if props.Role == "router" {
+	if p.Role == "router" {
 		info.Mode = "router"
 	}
-	if info.Model == "" && len(info.Models) > 0 {
+	if info.Mode == "router" {
+		u.mu.Lock()
+		// With nothing loaded, keep naming the last model so the next chat loads it again.
+		if loaded != "" || !slices.ContainsFunc(info.Models, func(e ModelEntry) bool { return e.ID == u.routed }) {
+			u.routed = loaded
+			if loaded == "" && len(info.Models) > 0 {
+				u.routed = info.Models[0].ID
+			}
+		}
+		u.mu.Unlock()
+		build := p.Build
+		if loaded != "" { // the router's own /props has no context size or modalities
+			var m props
+			if err := u.JSON(ctx, "GET", "/props"+u.query(), nil, &m); err == nil {
+				p = m
+			}
+		}
+		info.Model, p.Alias, p.Build = loaded, loaded, build
+	}
+	info.Model, info.Slots = p.Alias, p.Slots
+	info.Vision, info.Audio = p.Modalities.Vision, p.Modalities.Audio
+	if p.Defaults.NCtx > 0 {
+		info.NCtx = p.Defaults.NCtx
+	}
+	info.Details = map[string]any{"build": p.Build}
+	if info.Model == "" && info.Mode != "router" && len(info.Models) > 0 {
 		info.Model = info.Models[0].ID
 	}
 	return info, nil
@@ -333,6 +411,7 @@ type Telemetry struct {
 	NCtx      int      `json:"n_ctx"`
 	CtxUsed   int      `json:"ctx_used"`
 	RSS       uint64   `json:"rss"`
+	Launch    string   `json:"launch"`
 }
 
 func ptr(f float64) *float64 { return &f }
@@ -345,13 +424,16 @@ func (u *Upstream) telemetry(info ServerInfo) Telemetry {
 	var slots []struct {
 		Busy bool `json:"is_processing"`
 	}
-	if err := u.JSON(ctx, "GET", "/slots", nil, &slots); err == nil {
+	if err := u.JSON(ctx, "GET", "/slots"+u.query(), nil, &slots); err == nil {
 		t.Online, t.Slots = true, len(slots)
 		for _, s := range slots {
 			if s.Busy {
 				t.SlotsBusy++
 			}
 		}
+	}
+	if !t.Online && info.Mode == "router" { // a router with nothing loaded has no slots
+		t.Online = u.JSON(ctx, "GET", "/health", nil, &struct{}{}) == nil
 	}
 	u.mu.RLock()
 	last := u.last
@@ -365,7 +447,7 @@ func (u *Upstream) telemetry(info ServerInfo) Telemetry {
 	if last.DraftN > 0 {
 		t.Spec = ptr(100 * last.DraftOK / last.DraftN)
 	}
-	if res, err := u.do(ctx, "GET", "/metrics", nil); err == nil {
+	if res, err := u.do(ctx, "GET", "/metrics"+u.query(), nil); err == nil {
 		defer res.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		m := parseProm(string(b))
@@ -396,20 +478,42 @@ func (u *Upstream) telemetry(info ServerInfo) Telemetry {
 	return t
 }
 
+// rememberModel keeps the model the user last loaded on a server this app runs.
+func (s *Server) rememberModel(name string) {
+	if name == "" || !s.launch.Status().Managed {
+		return
+	}
+	if st := loadState(s.home); st.LastModel != name {
+		st.LastModel = name
+		saveState(s.home, st) // only a convenience, so a failure is not worth reporting
+	}
+}
+
 func (s *Server) telemetryLoop() {
 	var info ServerInfo
 	var at time.Time
 	var from string
-	for range time.Tick(time.Second) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.quit:
+			return
+		case <-tick.C:
+		}
 		if s.bus.Count() == 0 {
 			continue // idle: no polling, no allocations
 		}
 		if time.Since(at) > 10*time.Second || from != s.up.URL() {
 			info, _ = s.up.Info()
 			at, from = time.Now(), s.up.URL()
+			if info.Mode == "router" {
+				s.rememberModel(info.Model)
+			}
 		}
 		t := s.up.telemetry(info)
 		t.CtxUsed = s.agents.CtxUsed()
+		t.Launch = s.launch.Status().Message
 		s.bus.Emit("", "telemetry", t)
 	}
 }

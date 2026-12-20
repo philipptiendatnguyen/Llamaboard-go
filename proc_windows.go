@@ -9,7 +9,7 @@ import (
 )
 
 func setProcGroup(c *exec.Cmd) {
-	c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+	c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | createNoWindow, HideWindow: true}
 }
 
 func killTree(p *os.Process) error {
@@ -34,4 +34,10 @@ func rss() uint64 {
 	}
 	memInfo.Call(uintptr(h), uintptr(unsafe.Pointer(&c)), uintptr(c.cb))
 	return uint64(c.ws)
+}
+
+const createNoWindow = 0x08000000
+
+func hideWindow(c *exec.Cmd) {
+	c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: true}
 }

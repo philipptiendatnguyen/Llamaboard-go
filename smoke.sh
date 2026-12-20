@@ -5,7 +5,7 @@ UP="${1:-http://127.0.0.1:9931}"; PORT="${PORT:-7788}"; TMP="$(mktemp -d)"; TOKE
 EXE="${EXE:-$TMP/etude}"
 [ -x "$EXE" ] || (cd "$(dirname "$0")" && go build -trimpath -ldflags="-s -w" -o "$EXE" .) || exit 1
 mkdir "$TMP/proj"
-ETUDE_HOME="$TMP/home" "$EXE" --addr "127.0.0.1:$PORT" --token "$TOKEN" --upstream "$UP" --project "$TMP/proj" >"$TMP/log" 2>&1 &
+ETUDE_HOME="$TMP/home" "$EXE" --headless --addr "127.0.0.1:$PORT" --token "$TOKEN" --upstream "$UP" --project "$TMP/proj" >"$TMP/log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null' EXIT
 for _ in 1 2 3 4 5 6 7 8 9 10; do curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 1; done

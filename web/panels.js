@@ -2,6 +2,7 @@
 import { $, el, state, api, raw, toast, guard, modal, showTab, toggleRail, openSession, newSession, ensureSession, refreshSessions, refreshState } from './app.js';
 import { send, loadInput } from './chat.js';
 import { loadDiff } from './ide.js';
+import { inWindow } from './desktop.js';
 
 const sid = () => state.sess?.id || '';
 
@@ -11,6 +12,7 @@ export function onTelemetry(t) {
   const dot = $('t-dot');
   dot.className = 'dot' + (t.online ? (t.slots_busy ? ' busy' : ' on') : '');
   dot.title = t.online ? (t.slots_busy ? 'busy' : 'ready') : 'offline';
+  $('t-launch').textContent = t.online && t.launch?.startsWith('running') ? '' : t.launch || '';
   if (!t.online) return;
   $('t-model').textContent = (t.model || '—').split(/[\\/]/).pop();
   $('t-slot').textContent = `${t.slots_busy}/${t.slots}` + (t.deferred ? `+${t.deferred}` : '');
@@ -50,6 +52,16 @@ function renderLibrary() {
 
 const llm = async (path, body) => (await raw('/llm/' + path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
 
+// The router answers before it has finished, so follow the status until it arrives.
+async function settle(id, want) {
+  for (let i = 0; i < 120; i++) {
+    await new Promise(r => setTimeout(r, 1000));
+    await refreshState();
+    const now = state.info.server?.models?.find(m => m.id === id)?.status;
+    if (now === want || now === 'failed') return;
+  }
+}
+
 export function renderServer(info) {
   const s = info.server || {};
   $('t-model').textContent = (s.model || '—').split(/[\\/]/).pop();
@@ -63,7 +75,7 @@ export function renderServer(info) {
   ];
   for (const m of s.models || []) {
     const router = s.mode === 'router';
-    const act = op => guard(async () => { await llm('models/' + op, { model: m.id }); toast(`${op} requested`); setTimeout(refreshState, 1500); });
+    const act = op => guard(async () => { await llm('models/' + op, { model: m.id }); toast(`${op} requested`); await settle(m.id, op === 'load' ? 'loaded' : 'unloaded'); });
     nodes.push(el('div', { class: 'row' },
       el('span', { class: 'grow ell mono', title: m.id }, m.id.split(/[\\/]/).pop()), el('span', { class: m.status === 'loaded' ? 'ok' : 'muted' }, m.status),
       router && el('button', { onclick: () => { saved.model = m.id; store(); toast('Model selected'); } }, saved.model === m.id ? 'In use' : 'Use'),
@@ -101,7 +113,8 @@ const lines = (title, items) => modal(el('h3', {}, title), ...(items.length ? it
 const skillRows = skills => (skills || []).map(k => el('div', {}, el('div', { class: 'row' }, el('strong', { class: 'grow' }, k.name), el('span', { class: 'mono muted' }, `~${k.tokens} tok`)),
   el('p', { class: 'muted' }, k.description), ...(k.issues || []).map(i => el('p', { class: 'warn' }, i))));
 
-const download = (name, blob) => {
+const download = async (name, blob) => {
+  if (inWindow) return api('/api/save', { name, content: await blob.text() }); // a webview has no downloads folder
   const a = el('a', { href: URL.createObjectURL(blob), download: name });
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -110,7 +123,7 @@ const download = (name, blob) => {
 const exportAs = format => guard(async () => {
   if (!sid()) return toast('No session');
   const res = await raw(`/api/sessions/${sid()}/export?format=${format}`);
-  download(`${sid()}.${format}`, await res.blob());
+  await download(`${sid()}.${format}`, await res.blob());
 });
 
 async function rewind() {

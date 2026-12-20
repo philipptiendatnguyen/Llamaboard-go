@@ -543,6 +543,7 @@ func (st *Store) Rewind(sid, msg string, dry bool) ([]FileDiff, error) {
 
 func git(root string, stdin string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", root, "-c", "core.quotepath=off"}, args...)...)
+	hideWindow(cmd)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}

@@ -169,3 +169,8 @@ dialog::backdrop{background:rgba(0,0,0,.7)}
   #chat{padding:8px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+#setup{border-bottom:1px solid var(--line);display:grid;gap:8px}
+#setup[hidden]{display:none}
+#setup p{margin:0}
+.wrap{flex-wrap:wrap}
+#t-launch:empty{display:none}

@@ -27,3 +27,11 @@ func rss() uint64 {
 	runtime.ReadMemStats(&m)
 	return m.Sys - m.HeapReleased
 }
+
+func hideWindow(*exec.Cmd) {}
+
+func attachConsole() {}
+
+func webviewMissing() string { return "" }
+
+func fatalDialog(string) {}

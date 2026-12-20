@@ -9,7 +9,7 @@ if (-not $Exe) {
 }
 $env:ETUDE_HOME = "$tmp\home"
 $token = "smoke-" + [guid]::NewGuid().ToString("n")
-$p = Start-Process $Exe -PassThru -WindowStyle Hidden -ArgumentList "--addr 127.0.0.1:$Port --token $token --upstream $Upstream --project `"$tmp\proj`""
+$p = Start-Process $Exe -PassThru -WindowStyle Hidden -ArgumentList "--headless --addr 127.0.0.1:$Port --token $token --upstream $Upstream --project `"$tmp\proj`""
 $base = "http://127.0.0.1:$Port"
 $h = @{ Authorization = "Bearer $token" }
 $script:failed = 0

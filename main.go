@@ -40,19 +40,38 @@ type Server struct {
 	store   *Store
 	agents  *Runtime
 	mcp     *MCP
+	launch  *Launcher
+	shell   Shell         // nil in --headless mode
+	quit    chan struct{} // ends the telemetry loop when the project changes
+}
+
+// Shell is what the native window provides to the HTTP handlers.
+type Shell interface {
+	Pick(kind string) (string, error)
+	Save(name string, data []byte) error
+	OpenURL(url string) error
 }
 
 const csp = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; " +
 	"object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 func main() {
+	headless := flag.Bool("headless", false, "serve the web UI over HTTP without opening a window")
 	addr := flag.String("addr", "127.0.0.1:7777", "listen address; non-loopback requires --token")
 	token := flag.String("token", os.Getenv("ETUDE_TOKEN"), "bearer token (env ETUDE_TOKEN)")
 	upstream := flag.String("upstream", "", "llama-server URL (default from settings, else http://127.0.0.1:9931)")
-	project := flag.String("project", ".", "project directory the agent works in")
+	project := flag.String("project", "", "project directory the agent works in")
 	flag.Parse()
 	debug.SetGCPercent(50)
 	debug.SetMemoryLimit(80 << 20)
+	if !*headless {
+		runDesktop(*upstream, *project)
+		return
+	}
+	attachConsole()
+	if *project == "" {
+		*project = "."
+	}
 
 	s, err := newServer(*addr, *token, *upstream, *project)
 	if err != nil {
@@ -130,7 +149,7 @@ func newServer(addr, token, upstream, project string) (*Server, error) {
 	if abs, err = filepath.EvalSymlinks(abs); err != nil {
 		return nil, fmt.Errorf("project: %w", err)
 	}
-	s := &Server{cfg: cfg, home: home, project: abs, token: token, lan: lan, port: port, up: up, bus: NewBus()}
+	s := &Server{cfg: cfg, home: home, project: abs, token: token, lan: lan, port: port, up: up, bus: NewBus(), launch: &Launcher{}, quit: make(chan struct{})}
 	s.store = NewStore(filepath.Join(home, "projects", slug(abs)), abs)
 	s.mcp = NewMCP()
 	s.agents = NewRuntime(s)
@@ -189,7 +208,13 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", csp)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		if !s.hostAllowed(r.Host) {
+		if s.shell != nil {
+			// The window's requests never touch the network; the token check below still applies.
+			if r.Host != "wails.localhost" && r.Host != "wails" && r.Host != "localhost" {
+				http.Error(w, "forbidden host", http.StatusForbidden)
+				return
+			}
+		} else if !s.hostAllowed(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
@@ -472,6 +497,8 @@ func (s *Server) handler() http.Handler {
 	}))
 
 	s.fileRoutes(m)
+	s.launchRoutes(m)
+	s.shellRoutes(m)
 
 	m.HandleFunc("GET /api/skills", api(func(r *http.Request) (any, error) {
 		root, err := s.sessionRoot(r.URL.Query().Get("s"))

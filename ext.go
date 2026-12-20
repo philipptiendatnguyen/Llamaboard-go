@@ -45,6 +45,7 @@ func (rt *Runtime) hook(ctx context.Context, event, tool string, s *Session, ext
 		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		c := shellCmd("", h.Command)
 		cmd := exec.CommandContext(cctx, c.Path, c.Args[1:]...)
+		hideWindow(cmd)
 		cmd.Dir, cmd.Stdin, cmd.WaitDelay = s.Root, bytes.NewReader(j), time.Second
 		var out, errb ring
 		cmd.Stdout, cmd.Stderr = &out, &errb
@@ -232,6 +233,7 @@ func (c *mcpClient) connect(name string) error {
 	defer cancel()
 	if c.cfg.URL == "" {
 		cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
+		hideWindow(cmd)
 		cmd.Env = os.Environ()
 		for k, v := range c.cfg.Env {
 			cmd.Env = append(cmd.Env, k+"="+v)

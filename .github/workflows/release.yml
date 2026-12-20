@@ -1,0 +1,105 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+    branches: [main] # build and test only; publishing needs a tag
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod }
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: Icon
+        shell: bash
+        run: |
+          w=github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          (cd build && go run $w generate icons -input appicon.png -windowsfilename icon.ico -macfilename "")
+          go run $w generate syso -arch amd64 -icon build/icon.ico -manifest build/app.manifest -info build/info.json -out resource_windows_amd64.syso
+      - name: Build
+        shell: bash
+        run: CGO_ENABLED=0 go build -tags production -trimpath -ldflags="-s -w -H windowsgui" -o "out/Llamaboard-go-$GITHUB_REF_NAME-windows-amd64.exe" .
+      - uses: actions/upload-artifact@v7
+        with: { name: windows, path: out/*, if-no-files-found: error }
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod }
+      - name: GTK and WebKit
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: Build
+        run: go build -tags production -trimpath -ldflags="-s -w" -o "out/Llamaboard-go-$GITHUB_REF_NAME-linux-amd64" .
+      - uses: actions/upload-artifact@v7
+        with: { name: linux, path: out/*, if-no-files-found: error }
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version-file: go.mod }
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: Universal app bundle
+        run: |
+          for arch in arm64 amd64; do
+            GOARCH=$arch go build -tags production -trimpath -ldflags="-s -w" -o "bin-$arch" .
+          done
+          app=Llamaboard-go.app/Contents
+          mkdir -p $app/MacOS $app/Resources icon.iconset out
+          lipo -create -output $app/MacOS/Llamaboard-go bin-arm64 bin-amd64
+          cp build/Info.plist $app/Info.plist
+          for s in 16 32 128 256 512; do
+            sips -z $s $s build/appicon.png --out icon.iconset/icon_${s}x${s}.png >/dev/null
+            sips -z $((s*2)) $((s*2)) build/appicon.png --out icon.iconset/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns icon.iconset -o $app/Resources/icon.icns
+          codesign --force --deep -s - Llamaboard-go.app
+          ditto -c -k --keepParent Llamaboard-go.app "out/Llamaboard-go-$GITHUB_REF_NAME-macos-universal.app.zip"
+      - uses: actions/upload-artifact@v7
+        with: { name: macos, path: out/*, if-no-files-found: error }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - name: Checksums and notes
+        run: |
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          cat > notes.md <<'NOTES'
+          Native desktop app that finds your llama.cpp server and models on launch.
+
+          - **Windows** (amd64): run the `.exe`. Needs the WebView2 Runtime. The file is unsigned.
+          - **Linux** (amd64): `chmod +x`, then run. Needs GTK 4 and WebKitGTK 6.0.
+          - **macOS** (universal): unzip. The app is signed ad hoc and not notarised, so clear the quarantine
+            flag first: `xattr -dr com.apple.quarantine Llamaboard-go.app`
+
+          Verify downloads with `SHA256SUMS.txt`.
+          NOTES
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: Llamaboard-go ${{ github.ref_name }}
+          body_path: notes.md
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/Llamaboard-go-*
+            dist/SHA256SUMS.txt

@@ -4,4 +4,6 @@ etude-cc
 llamaboard*
 .env
 .env.*
-.claude/
+*.syso
+/out/
+build/*.ico
