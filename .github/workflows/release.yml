@@ -87,11 +87,8 @@ jobs:
           cat > notes.md <<'NOTES'
           Native desktop app that finds your llama.cpp server and models on launch.
 
-          New in 1.0.2:
-          - Redesigned dark interface.
-          - Per-reply footer with model, token counts, duration and speed.
-          - Edit, continue and delete messages; export and share from any reply.
-          - Smoother streaming: finished text is no longer re-rendered, and desktop events are batched.
+          New in 1.0.3:
+          - Windows: file version and product details now read correctly in PowerShell and other .NET tools.
 
           - **Windows** (amd64): run the `.exe`. Needs the WebView2 Runtime. The file is unsigned.
           - **Linux** (amd64): `chmod +x`, then run. Needs GTK 4 and WebKitGTK 6.0.
