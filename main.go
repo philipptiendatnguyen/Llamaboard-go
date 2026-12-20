@@ -91,7 +91,7 @@ func main() {
 		}
 		log.Print("LAN mode is plain HTTP: the token can be sniffed. Use it only on a trusted network or over a VPN.")
 	}
-	fmt.Printf("Etude-CC  http://%s/#token=%s\nproject   %s\nupstream  %s\n",
+	fmt.Printf("Llamaboard-go  http://%s/#token=%s\nproject   %s\nupstream  %s\n",
 		net.JoinHostPort(show, s.port), s.token, s.project, s.up.URL())
 	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	log.Fatal(srv.Serve(ln))
@@ -407,6 +407,26 @@ func (s *Server) handler() http.Handler {
 			return nil, errBusy
 		}
 		return nil, s.store.SetHead(r.PathValue("id"), in.ID)
+	}))
+	m.HandleFunc("POST /api/sessions/{id}/delete", api(func(r *http.Request) (any, error) {
+		in, err := body[struct{ ID string }](r)
+		if err != nil {
+			return nil, err
+		}
+		if s.agents.Running(r.PathValue("id")) {
+			return nil, errBusy
+		}
+		return nil, s.store.Delete(r.PathValue("id"), in.ID)
+	}))
+	m.HandleFunc("POST /api/sessions/{id}/edit", api(func(r *http.Request) (any, error) {
+		in, err := body[struct{ ID, Content string }](r)
+		if err != nil {
+			return nil, err
+		}
+		if s.agents.Running(r.PathValue("id")) {
+			return nil, errBusy
+		}
+		return nil, s.store.Revise(r.PathValue("id"), in.ID, in.Content)
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/fork", api(func(r *http.Request) (any, error) {
 		in, err := body[idReq](r)

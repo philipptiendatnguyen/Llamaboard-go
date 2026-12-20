@@ -1,7 +1,9 @@
 // Transcript rendering, streaming, branching, composer, attachments, approvals.
 import { $, el, state, api, raw, toast, guard, modal, ensureSession, reloadSession, openSession, refreshSessions } from './app.js';
-import { md, splitThink } from './md.js';
-import { slashList, runSlash, engineParams, systemPrompt } from './panels.js';
+import { md, splitThink, stableCut } from './md.js';
+import { icon } from './icons.js';
+import { parseModel, duration, tokens } from './stats.js';
+import { slashList, runSlash, engineParams, systemPrompt, download } from './panels.js';
 
 const WINDOW = 200; // older messages load on demand, so the DOM stays small
 let shown = WINDOW;
@@ -59,6 +61,76 @@ function media(a) {
   return el('details', {}, el('summary', {}, a.name), el('pre', {}, a.data));
 }
 
+const act = (name, label, run) => el('button', { class: 'ic', type: 'button', title: label, 'aria-label': label, onclick: guard(run) }, icon(name));
+
+const after = async () => { await reloadSession(); await refreshSessions(); };
+
+function editReply(m) {
+  const text = el('textarea', { rows: 12, value: m.content, 'aria-label': 'Reply text' });
+  modal(el('h3', {}, 'Edit reply'), text, el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: guard(async () => {
+    await api(`/api/sessions/${state.sess.id}/edit`, { id: m.id, content: text.value });
+    $('modal').close();
+    await after();
+  }) }, 'Save as new branch')));
+}
+
+function deleteMsg(m) {
+  modal(el('h3', {}, 'Delete this message?'), el('p', { class: 'muted' }, 'It and every reply below it leave the conversation. Files stay as they are.'),
+    el('div', { class: 'row end' }, el('button', { onclick: () => $('modal').close() }, 'Cancel'), el('button', { class: 'err', onclick: guard(async () => {
+      await api(`/api/sessions/${state.sess.id}/delete`, { id: m.id });
+      $('modal').close();
+      await after();
+    }) }, 'Delete')));
+}
+
+function share(m) {
+  const file = async (name, text) => { await download(name, new Blob([text])); $('modal').close(); };
+  const session = async format => file(`${state.sess.id}.${format}`, await (await raw(`/api/sessions/${state.sess.id}/export?format=${format}`)).text());
+  const row = (label, run) => el('button', { onclick: guard(run) }, label);
+  modal(el('h3', {}, 'Export and share'), el('div', { class: 'row wrap' },
+    row('Save reply', () => file(`reply-${m.id}.md`, m.content)), row('Save chat as Markdown', () => session('md')),
+    row('Save chat as JSON', () => session('json')), row('Read aloud', () => speak(splitThink(m.content).text))));
+}
+
+async function fork(m) {
+  const s = await api(`/api/sessions/${state.sess.id}/fork`, { id: m.id });
+  await refreshSessions();
+  await openSession(s.id);
+}
+
+function editPrompt(m) {
+  editing = m.parent;
+  attachments = [...(m.attachments || [])];
+  renderAttach();
+  loadInput(m.content);
+  $('branchnote').textContent = 'Editing: sends a new branch';
+}
+
+// The footer always has the same rows, with or without telemetry, so nothing shifts.
+function footer(m) {
+  const reply = m.role === 'assistant';
+  const plain = reply && !m.calls?.length && m.content;
+  const actions = el('div', { class: 'actions' },
+    act('copy', 'Copy', () => navigator.clipboard?.writeText(m.content)),
+    !reply ? act('edit', 'Edit and resend', () => editPrompt(m)) : plain && act('edit', 'Edit', () => editReply(m)),
+    reply && act('regen', 'Regenerate', () => post({ regenerate: true, parent: m.parent })),
+    plain && act('cont', 'Continue', () => post({ continue: m.id, parent: m.parent })),
+    act('fork', 'Fork from here', () => fork(m)),
+    reply && act('export', 'Export and share', () => share(m)),
+    act('trash', 'Delete', () => deleteMsg(m)));
+  if (!reply) return el('div', { class: 'foot' }, actions);
+  const pills = el('div', { class: 'pills' }, ...parseModel(m.model).map((t, i) => el('span', { class: 'pill', title: t }, !i && icon('chip'), t)));
+  const st = m.stats;
+  if (st?.gen_n) {
+    const t = tokens(st);
+    pills.append(el('span', { class: 'tok' }, el('button', { type: 'button' }, `${t.total} tokens`),
+      el('span', { role: 'tooltip' }, `prompt ${t.prompt} · gen ${t.gen} · cache ${t.cache}%`)),
+    el('span', { class: 'stat' }, duration(st.elapsed_ms)),
+    el('span', { class: 'stat', title: `prompt ${st.prompt_tps.toFixed(1)} tok/s · first token ${duration(st.ttft_ms)}` }, `${st.gen_tps.toFixed(2)} tok/s`));
+  }
+  return el('div', { class: 'foot' }, pills, actions);
+}
+
 function msgNode(m) {
   if (m.role === 'tool') {
     const bad = m.content.startsWith('error:');
@@ -70,23 +142,13 @@ function msgNode(m) {
   if (m.role === 'summary') return el('div', { class: 'msg summary' }, el('details', {}, el('summary', {}, 'Compacted history'), el('div', { class: 'md', innerHTML: md(m.content) })));
   const sib = siblings(m);
   const i = sib.indexOf(m);
-  const head = el('header', {}, el('span', {}, m.role === 'user' ? 'You' : (m.model || 'Assistant').split(/[\\/]/).pop().slice(0, 40)));
-  if (sib.length > 1) {
-    head.append(el('button', { onclick: () => setHead(sib[(i + sib.length - 1) % sib.length].id), 'aria-label': 'Previous branch' }, '‹'),
-      el('span', { class: 'mono' }, `${i + 1}/${sib.length}`),
-      el('button', { onclick: () => setHead(sib[(i + 1) % sib.length].id), 'aria-label': 'Next branch' }, '›'));
-  }
-  head.append(el('button', { onclick: () => navigator.clipboard?.writeText(m.content) }, 'Copy'));
-  if (m.role === 'user') head.append(el('button', { onclick: () => { editing = m.parent; attachments = [...(m.attachments || [])]; renderAttach(); loadInput(m.content); $('branchnote').textContent = 'Editing: sends a new branch'; } }, 'Edit'));
-  else head.append(el('button', { onclick: guard(() => post({ regenerate: true, parent: m.parent })) }, 'Regenerate'), el('button', { onclick: guard(() => speak(splitThink(m.content).text)) }, 'Speak'));
-  head.append(el('button', { onclick: guard(async () => {
-    const s = await api(`/api/sessions/${state.sess.id}/fork`, { id: m.id });
-    await refreshSessions();
-    await openSession(s.id);
-  }) }, 'Fork'));
+  const head = sib.length > 1 && el('header', {},
+    act('prev', 'Previous branch', () => setHead(sib[(i + sib.length - 1) % sib.length].id)),
+    el('span', {}, `${i + 1}/${sib.length}`),
+    act('next', 'Next branch', () => setHead(sib[(i + 1) % sib.length].id)));
   const calls = (m.calls || []).map(c => el('div', { class: 'muted mono ell' }, `→ ${c.function.name} ${c.function.arguments.slice(0, 160)}`));
   const content = m.role === 'user' ? [el('div', { class: 'md', innerHTML: md(m.content) })] : body(m.text_calls ? '' : m.content, m.reasoning);
-  return el('div', { class: 'msg ' + m.role }, head, el('div', { class: 'body' }, ...content, ...(m.attachments || []).map(media), ...calls));
+  return el('div', { class: 'msg ' + m.role }, head, el('div', { class: 'body' }, ...content, ...(m.attachments || []).map(media), ...calls), footer(m));
 }
 
 export function onMsg(m) {
@@ -102,23 +164,39 @@ export function onMsg(m) {
 
 export function onDelta({ text, reasoning }) {
   if (!live) {
-    const node = el('div', { class: 'msg assistant live' }, el('header', {}, 'Assistant'), el('div', { class: 'body' }));
+    const think = el('details', { hidden: true }, el('summary', {}, 'Reasoning'), streamBox());
+    const answer = streamBox();
+    const node = el('div', { class: 'msg assistant live' }, el('div', { class: 'body' }, think, answer));
     chat().append(node);
-    live = { node, text: '', think: '', frame: 0, last: 0 };
+    live = { node, think, answer, text: '', reasoning: '', frame: 0 };
   }
   live.text += text;
-  live.think += reasoning;
-  if (!live.frame) live.frame = setTimeout(paint, 80); // batch tokens; re-render at most ~12x a second
+  live.reasoning += reasoning;
+  live.frame ||= requestAnimationFrame(paint); // at most one DOM commit per frame
+}
+
+const streamBox = () => el('div', { class: 'md' }, el('div', { class: 'md' }), el('div', { class: 'md' }));
+
+// Finished blocks are parsed once; only the unfinished tail is parsed again.
+function renderStream(box, src) {
+  const [done, tail] = box.children;
+  if (!src.startsWith(box.src || '')) { done.replaceChildren(); box.src = ''; }
+  const from = box.src?.length || 0;
+  const cut = from + stableCut(src.slice(from));
+  if (cut > from) done.insertAdjacentHTML('beforeend', md(src.slice(from, cut))); // md() escapes everything
+  box.src = src.slice(0, cut);
+  tail.innerHTML = md(src.slice(cut));
 }
 
 function paint() {
   if (!live) return;
-  const stickNow = atBottom();
-  const box = live.node.lastElementChild;
-  const open = box.querySelector('details')?.open;
-  box.replaceChildren(...body(live.text, live.think));
-  if (open) box.querySelector('details').open = true;
   live.frame = 0;
+  const stickNow = atBottom();
+  const t = splitThink(live.text);
+  const think = [live.reasoning, t.think].filter(Boolean).join('\n');
+  live.think.hidden = !think || !$('think').checked;
+  if (!live.think.hidden) renderStream(live.think.lastElementChild, think);
+  renderStream(live.answer, t.text);
   if (stickNow) stick();
 }
 
@@ -130,7 +208,7 @@ function setRunning(on) {
 
 export function onStatus({ running, error }) {
   setRunning(running);
-  if (error) toast(error);
+  if (error) toast(error, true);
   if (running) $('lanes').replaceChildren();
 }
 
@@ -204,8 +282,14 @@ function choose(name) {
 
 async function post(extra) {
   const id = await ensureSession();
-  await api(`/api/sessions/${id}/send`, { agent: $('agent').checked, params: engineParams(), system: systemPrompt(), ...extra });
-  if (extra.regenerate) { state.sess.head = extra.parent; renderChat(); }
+  const replacing = extra.regenerate || extra.continue;
+  if (replacing) { state.sess.head = extra.parent; renderChat(); } // before the first token arrives
+  try {
+    await api(`/api/sessions/${id}/send`, { agent: $('agent').checked, params: engineParams(), system: systemPrompt(), ...extra });
+  } catch (e) {
+    if (replacing) await reloadSession();
+    throw e;
+  }
 }
 
 export const send = guard(async (content, extra = {}) => {

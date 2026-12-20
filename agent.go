@@ -62,7 +62,19 @@ type Msg struct {
 	Attachments []Attachment `json:"attachments,omitempty"`
 	Diff        string       `json:"diff,omitempty"`
 	Model       string       `json:"model,omitempty"`
+	Stats       *Stats       `json:"stats,omitempty"`
 	TS          int64        `json:"ts"`
+}
+
+// Stats are the server's timings for one reply plus what only the client can see.
+type Stats struct {
+	PromptN   int     `json:"prompt_n"` // evaluated, cached tokens excluded
+	CacheN    int     `json:"cache_n"`
+	GenN      int     `json:"gen_n"`
+	PromptPS  float64 `json:"prompt_tps"`
+	GenPS     float64 `json:"gen_tps"`
+	TTFTMs    int64   `json:"ttft_ms"`
+	ElapsedMs int64   `json:"elapsed_ms"`
 }
 
 type Session struct {
@@ -162,6 +174,8 @@ func (st *Store) Load(id string) (*Session, error) {
 				s.Head = r.Msg.ID
 			case r.T == "head":
 				s.Head = r.ID
+			case r.T == "del":
+				s.drop(r.ID)
 			case r.T == "todo":
 				s.Todos = append([]Todo{}, r.Todos...)
 			case r.T == "snap" && r.Snap != nil:
@@ -288,6 +302,68 @@ func (st *Store) create(m Meta) (*Session, error) {
 	return st.Load(m.ID)
 }
 
+// drop hides a message and everything below it; the transcript file keeps them.
+func (s *Session) drop(id string) {
+	target := s.find(id)
+	if target == nil {
+		return
+	}
+	gone := map[string]bool{id: true}
+	keep := s.Msgs[:0]
+	for _, m := range s.Msgs { // children are always written after their parents
+		if gone[m.ID] || gone[m.Parent] {
+			gone[m.ID] = true
+			continue
+		}
+		keep = append(keep, m)
+	}
+	s.Msgs = keep
+	if !gone[s.Head] {
+		return
+	}
+	s.Head = target.Parent
+	for _, m := range keep { // show another branch of the same turn if one survives
+		if m.Parent == target.Parent && m.Role == target.Role {
+			s.Head = m.ID
+		}
+	}
+	for _, m := range keep {
+		if m.Parent == s.Head {
+			s.Head = m.ID
+		}
+	}
+}
+
+// Delete removes a message and its replies from the conversation.
+func (st *Store) Delete(id, msg string) error {
+	s, err := st.Load(id)
+	if err != nil {
+		return err
+	}
+	if s.find(msg) == nil {
+		return errors.New("unknown message")
+	}
+	return st.append(id, rec{T: "del", ID: msg})
+}
+
+// Revise adds an edited copy of a message as a new branch beside it.
+func (st *Store) Revise(id, msg, content string) error {
+	s, err := st.Load(id)
+	if err != nil {
+		return err
+	}
+	old := s.find(msg)
+	if old == nil || old.Role != "assistant" {
+		return errors.New("only replies can be edited in place")
+	}
+	if len(old.Calls) > 0 {
+		return errors.New("a reply that called tools cannot be edited")
+	}
+	n := *old
+	n.ID, n.Content, n.Stats, n.TS = newID(), content, nil, time.Now().Unix()
+	return st.append(id, rec{T: "msg", Msg: &n})
+}
+
 // Fork copies the path up to msg (default head) into a new session.
 func (st *Store) Fork(id, msg string) (*Session, error) {
 	s, err := st.Load(id)
@@ -412,7 +488,7 @@ func NewBus() *Bus { return &Bus{subs: map[chan []byte]bool{}} }
 
 // Subscribe delivers events until the returned cancel is called or the reader falls behind.
 func (b *Bus) Subscribe() (<-chan []byte, func()) {
-	c := make(chan []byte, 512)
+	c := make(chan []byte, busDepth)
 	b.mu.Lock()
 	b.subs[c] = true
 	b.mu.Unlock()
@@ -440,7 +516,7 @@ func (b *Bus) Emit(sid, typ string, data any) {
 }
 
 func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request) {
-	c := make(chan []byte, 512)
+	c := make(chan []byte, busDepth)
 	b.mu.Lock()
 	b.subs[c] = true
 	b.mu.Unlock()
@@ -473,6 +549,24 @@ func (b *Bus) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const busDepth = 4096 // a subscriber that falls this far behind is dropped
+
+// batch joins the event in hand and everything already queued into one JSON array.
+func batch(first []byte, queued <-chan []byte) []byte {
+	out := append([]byte{'['}, first...)
+	for {
+		select {
+		case j, ok := <-queued:
+			if !ok {
+				return append(out, ']')
+			}
+			out = append(append(out, ','), j...)
+		default:
+			return append(out, ']')
+		}
+	}
+}
+
 // ---- runtime ----
 
 type Params map[string]any
@@ -484,6 +578,7 @@ type SendReq struct {
 	Attachments []Attachment `json:"attachments"`
 	Parent      *string      `json:"parent"`
 	Regenerate  bool         `json:"regenerate"`
+	Continue    string       `json:"continue"` // id of a reply to extend
 	Params      Params       `json:"params"`
 	Agent       bool         `json:"agent"`
 	System      string       `json:"system"`
@@ -650,6 +745,13 @@ func (rt *Runtime) Send(sid string, in SendReq) error {
 		}
 		parent = *in.Parent
 	}
+	if in.Continue != "" {
+		old := s.find(in.Continue)
+		if old == nil || old.Role != "assistant" || len(old.Calls) > 0 || old.Content == "" {
+			return errors.New("only a plain reply can be continued")
+		}
+		return rt.start(sid, func(ctx context.Context) error { return rt.extend(ctx, sid, s, old, in) })
+	}
 	if !in.Regenerate && strings.TrimSpace(in.Content) == "" && len(in.Attachments) == 0 {
 		return errors.New("empty message")
 	}
@@ -685,6 +787,38 @@ func (rt *Runtime) Send(sid string, in SendReq) error {
 		rt.hook(context.WithoutCancel(ctx), "Stop", "", s, nil)
 		return err
 	})
+}
+
+// extend asks the model to carry on from a reply and stores the longer text as a sibling branch.
+func (rt *Runtime) extend(ctx context.Context, sid string, s *Session, old *Msg, in SendReq) error {
+	info, err := rt.srv.up.Info()
+	if err != nil {
+		return err
+	}
+	msgs := wire(s.path(old.ID))
+	if in.System != "" {
+		msgs = append([]map[string]any{{"role": "system", "content": in.System}}, msgs...)
+	}
+	if err := rt.srv.store.append(sid, rec{T: "head", ID: old.Parent}); err != nil {
+		return err
+	}
+	rt.srv.bus.Emit(sid, "delta", map[string]string{"text": old.Content, "reasoning": old.Reasoning})
+	m, cerr := rt.complete(ctx, msgs, nil, in.Params, func(t, th string) {
+		rt.srv.bus.Emit(sid, "delta", map[string]string{"text": t, "reasoning": th})
+	})
+	m.Parent, m.Model = old.Parent, info.Model
+	m.Content = old.Content + strings.TrimPrefix(m.Content, old.Content) // some servers echo the prefix
+	m.Reasoning = old.Reasoning + m.Reasoning
+	if cerr != nil && m.Content == old.Content && m.Reasoning == old.Reasoning { // nothing new arrived
+		if err := rt.srv.store.append(sid, rec{T: "head", ID: old.ID}); err != nil {
+			return err
+		}
+		return cerr
+	}
+	if err := rt.add(sid, m); err != nil {
+		return err
+	}
+	return cerr
 }
 
 type run struct {
@@ -898,6 +1032,9 @@ func (rt *Runtime) complete(ctx context.Context, msgs []map[string]any, tools []
 	if rt.srv.up.routedModel() == "" {
 		rt.srv.up.Info() // learn a router's loaded model; errors surface on the request below
 	}
+	start := time.Now()
+	var ttft int64
+	var last Timings
 	res, err := rt.srv.up.do(ctx, "POST", "/v1/chat/completions", req)
 	if err != nil {
 		return m, err
@@ -914,6 +1051,7 @@ func (rt *Runtime) complete(ctx context.Context, msgs []map[string]any, tools []
 			return errors.New("llama-server: " + string(c.Error))
 		}
 		if c.Timings != nil {
+			last = *c.Timings
 			rt.srv.up.mu.Lock()
 			rt.srv.up.last = *c.Timings
 			rt.srv.up.mu.Unlock()
@@ -927,6 +1065,9 @@ func (rt *Runtime) complete(ctx context.Context, msgs []map[string]any, tools []
 			content.WriteString(ch.Delta.Content)
 			reasoning.WriteString(ch.Delta.Reasoning)
 			if ch.Delta.Content != "" || ch.Delta.Reasoning != "" {
+				if ttft == 0 {
+					ttft = max(1, time.Since(start).Milliseconds())
+				}
 				onDelta(ch.Delta.Content, ch.Delta.Reasoning)
 			}
 			for _, d := range ch.Delta.Calls {
@@ -945,6 +1086,8 @@ func (rt *Runtime) complete(ctx context.Context, msgs []map[string]any, tools []
 		return nil
 	})
 	m.Content, m.Reasoning = content.String(), reasoning.String()
+	m.Stats = &Stats{PromptN: int(last.PromptN), CacheN: int(last.CacheN), GenN: int(last.PredN),
+		PromptPS: last.PromptPS, GenPS: last.PredPS, TTFTMs: ttft, ElapsedMs: time.Since(start).Milliseconds()}
 	for i := 0; i < len(calls); i++ {
 		if calls[i] != nil {
 			m.Calls = append(m.Calls, *calls[i])
@@ -1289,7 +1432,7 @@ func (rt *Runtime) compact(ctx context.Context, sid string) error {
 	if strings.TrimSpace(m.Content) == "" {
 		return errors.New("model returned an empty summary; history kept")
 	}
-	m.Role, m.Parent, m.Reasoning, m.Calls = "summary", s.Head, "", nil
+	m.Role, m.Parent, m.Reasoning, m.Calls, m.Stats = "summary", s.Head, "", nil, nil
 	rt.mu.Lock()
 	rt.ctxUsed = len(m.Content) / 4
 	rt.mu.Unlock()

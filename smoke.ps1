@@ -22,7 +22,7 @@ function Invoke-Api($path, $body, $method = "Get") {
 }
 try {
   Start-Sleep -Seconds 1
-  Test-Step "static" { if ((Invoke-WebRequest "$base/" -UseBasicParsing).Content -notmatch "Etude-CC") { throw "no index" } }
+  Test-Step "static" { if ((Invoke-WebRequest "$base/" -UseBasicParsing).Content -notmatch "Llamaboard-go") { throw "no index" } }
   Test-Step "auth required" { try { Invoke-RestMethod "$base/api/state" | Out-Null; throw "served without token" } catch { if ($_.Exception.Response.StatusCode.value__ -ne 401) { throw } } }
   Test-Step "upstream" { $s = Invoke-Api "/api/state"; if (-not $s.online) { throw $s.error }; "($($s.server.mode), ctx $($s.server.n_ctx))" }
   Test-Step "health" { (Invoke-Api "/llm/health").status }

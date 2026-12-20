@@ -6,7 +6,7 @@ export const inWindow = location.protocol === 'wails:' || location.hostname === 
 
 export async function bridge(handle) {
   const { Events } = await import('/wails/runtime.js');
-  Events.On('llamaboard', e => handle(JSON.parse(Array.isArray(e.data) ? e.data[0] : e.data)));
+  Events.On('llamaboard', e => JSON.parse(Array.isArray(e.data) ? e.data[0] : e.data).forEach(handle));
 }
 
 export function onLaunch(st) {

@@ -64,3 +64,18 @@ export function splitThink(content) {
   if (close >= 0) { think += text.slice(0, close); text = text.slice(close + 8); }
   return { think: think.trim(), text: text.trimStart() };
 }
+
+// stableCut is how much of a still-streaming text can no longer change: everything
+// up to the last blank line that is not inside an open code fence.
+export function stableCut(src) {
+  let cut = 0, pos = 0, fence = '';
+  for (const line of src.split('\n')) {
+    const end = pos + line.length + 1;
+    const mark = line.match(/^\s{0,3}(```|~~~)/)?.[1];
+    if (fence) { if (line.trimStart().startsWith(fence)) fence = ''; }
+    else if (mark) fence = mark;
+    else if (!line.trim() && end <= src.length) cut = end;
+    pos = end;
+  }
+  return cut;
+}

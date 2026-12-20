@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -125,7 +126,8 @@ func runDesktop(upstream, project string) {
 		for {
 			events, cancel := s.bus.Subscribe()
 			for j := range events {
-				d.app.Event.Emit("llamaboard", strings.ToValidUTF8(string(j), "\uFFFD"))
+				d.app.Event.Emit("llamaboard", strings.ToValidUTF8(string(batch(j, events)), "\uFFFD"))
+				time.Sleep(16 * time.Millisecond) // one IPC call per frame, however fast tokens arrive
 			}
 			cancel() // dropped for falling behind; subscribe again
 		}

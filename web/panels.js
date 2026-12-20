@@ -113,7 +113,7 @@ const lines = (title, items) => modal(el('h3', {}, title), ...(items.length ? it
 const skillRows = skills => (skills || []).map(k => el('div', {}, el('div', { class: 'row' }, el('strong', { class: 'grow' }, k.name), el('span', { class: 'mono muted' }, `~${k.tokens} tok`)),
   el('p', { class: 'muted' }, k.description), ...(k.issues || []).map(i => el('p', { class: 'warn' }, i))));
 
-const download = async (name, blob) => {
+export const download = async (name, blob) => {
   if (inWindow) return api('/api/save', { name, content: await blob.text() }); // a webview has no downloads folder
   const a = el('a', { href: URL.createObjectURL(blob), download: name });
   a.click();

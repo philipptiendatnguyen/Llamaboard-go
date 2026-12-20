@@ -48,7 +48,8 @@ export async function api(path, body, method) {
 }
 
 let toastTimer;
-export function toast(msg) {
+export function toast(msg, bad = msg instanceof Error) {
+  $('toast').className = bad ? 'err' : '';
   $('toast').textContent = String(msg?.message || msg);
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $('toast').textContent = ''; }, 6000);
@@ -68,7 +69,7 @@ function askToken() {
   if (asking) return;
   asking = true;
   const input = el('input', { class: 'grow mono', type: 'password', placeholder: 'token' });
-  modal(el('h3', {}, 'Access token'), el('p', {}, 'Open the URL printed by etude, or paste the token.'),
+  modal(el('h3', {}, 'Access token'), el('p', {}, 'Open the URL printed at startup, or paste the token.'),
     el('div', { class: 'row' }, input, el('button', { onclick: () => { localStorage.setItem('token', input.value.trim()); location.reload(); } }, 'Save')));
 }
 
@@ -283,7 +284,7 @@ function initKeys() {
 export async function refreshState() {
   state.info = await api('/api/state');
   renderServer(state.info);
-  if (!state.info.online) toast('llama-server unreachable: ' + (state.info.error || state.info.upstream));
+  if (!state.info.online) toast('llama-server unreachable: ' + (state.info.error || state.info.upstream), true);
 }
 
 async function boot() {

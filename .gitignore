@@ -7,3 +7,5 @@ llamaboard*
 *.syso
 /out/
 build/*.ico
+.env*
+.claude/

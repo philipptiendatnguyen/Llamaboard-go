@@ -1,4 +1,4 @@
-# Etude-CC architecture and API
+# Llamaboard-go architecture and API
 
 ```
 etude-cc/
@@ -33,7 +33,8 @@ Pass-through to the active llama-server (its key is injected, yours is stripped)
 | GET events | | SSE: `delta msg status approval ask todo tool term diff agent telemetry` |
 | GET/POST sessions | `{title,folder,root}` | list / session |
 | GET/PATCH/DELETE sessions/{id} | `{title,folder,mode}` | DELETE archives |
-| POST sessions/{id}/send | `{content,attachments,parent,regenerate,params,agent,system}` | 202 |
+| POST sessions/{id}/send | `{content,attachments,parent,regenerate,continue,params,agent,system}` | 202 |
+| POST sessions/{id}/edit, delete | `{id,content}` / `{id}` | edit adds a sibling reply; delete hides a message and its replies |
 | POST sessions/{id}/cancel, head, fork, compact | `{id}` | |
 | GET sessions/{id}/checkpoints, context, export | `?format=md\|json` | |
 | POST sessions/{id}/rewind | `{msg,dry}` | diff preview, or atomic restore |
