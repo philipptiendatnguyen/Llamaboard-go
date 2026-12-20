@@ -1,0 +1,7 @@
+dist/
+*.exe
+etude-cc
+llamaboard*
+.env
+.env.*
+.claude/

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Etude-CC</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="strip" aria-label="Telemetry">
+  <button id="tg-left" class="ic" aria-label="Toggle sessions and files (Ctrl+B)"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM6 3v10"/></svg></button>
+  <div id="tele" aria-live="off">
+    <span id="t-dot" class="dot"></span><button id="t-model" class="txt" title="Model">—</button>
+    <span><i>slot</i><b id="t-slot">—</b></span>
+    <span><i>prompt</i><b id="t-ptps">—</b></span>
+    <span><i>gen</i><b id="t-gtps">—</b></span>
+    <span><i>cache</i><b id="t-cache">—</b></span>
+    <span><i>spec</i><b id="t-spec">—</b></span>
+    <span><i>ctx</i><b id="t-ctx">—</b></span>
+    <span><i>ram</i><b id="t-ram">—</b></span>
+  </div>
+  <button id="tg-right" class="ic" aria-label="Toggle inspector (Ctrl+Shift+B)"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM10 3v10"/></svg></button>
+</header>
+
+<main id="layout">
+  <aside id="left" aria-label="Sessions and files">
+    <nav class="tabs" data-group="left">
+      <button data-tab="sessions" class="on">Sessions</button><button data-tab="files">Files</button>
+    </nav>
+    <section data-pane="sessions" class="scroll">
+      <div class="row pad"><button id="new" class="grow">New session</button><button id="import">Import</button></div>
+      <input id="filter" class="pad-x" placeholder="Filter" aria-label="Filter sessions">
+      <ul id="sessions" class="list"></ul>
+    </section>
+    <section data-pane="files" class="scroll" hidden><ul id="tree" class="list"></ul></section>
+  </aside>
+  <div class="split" data-split="left" role="separator" aria-orientation="vertical" tabindex="0"></div>
+
+  <div id="center">
+    <div id="bar" class="row">
+      <span id="title" class="grow ell">No session</span>
+      <label class="chk"><input type="checkbox" id="agent" checked> agent</label>
+      <label class="chk"><input type="checkbox" id="think" checked> thinking</label>
+      <select id="mode" aria-label="Permission mode"><option>plan</option><option selected>ask</option><option>auto</option><option>restricted</option></select>
+      <button id="btn-engine">Engine</button>
+    </div>
+    <div id="chat" class="scroll" role="log"></div>
+    <div id="lanes"></div>
+    <div id="prompts"></div>
+    <form id="composer">
+      <div id="menu" role="listbox" hidden></div>
+      <div id="attach"></div>
+      <textarea id="input" rows="1" placeholder="Message, or / for commands" aria-label="Message"></textarea>
+      <div id="preview" class="md" hidden></div>
+      <div class="row">
+        <label class="btn">Attach<input type="file" id="file" multiple hidden></label>
+        <button type="button" id="tg-preview">Preview</button>
+        <span id="branchnote" class="grow muted ell"></span>
+        <button type="button" id="stop" hidden>Stop (Esc)</button>
+        <button type="submit" id="send" class="primary">Send</button>
+      </div>
+    </form>
+    <div id="termwrap" hidden>
+      <div class="row pad-x"><span class="grow muted">Terminal</span><button id="term-clear">Clear</button><button id="term-kill" hidden>Kill</button></div>
+      <pre id="term" class="scroll"></pre>
+      <form id="termform" class="row"><span class="muted">$</span><input id="termcmd" class="grow mono" aria-label="Shell command" autocomplete="off" spellcheck="false"></form>
+    </div>
+  </div>
+
+  <div class="split" data-split="right" role="separator" aria-orientation="vertical" tabindex="0"></div>
+  <aside id="right" aria-label="Diff and inspector">
+    <nav class="tabs" data-group="right">
+      <button data-tab="diff" class="on">Diff</button><button data-tab="todo">Todo</button><button data-tab="context">Context</button><button data-tab="engine">Engine</button><button data-tab="info">Info</button>
+    </nav>
+    <section data-pane="diff" class="scroll">
+      <div class="row pad"><span id="diffsum" class="grow muted">No changes</span><button id="diffmode">Side by side</button><button id="diffrefresh">Refresh</button></div>
+      <div id="diff"></div>
+    </section>
+    <section data-pane="todo" class="scroll" hidden><ul id="todos" class="list"></ul></section>
+    <section data-pane="context" class="scroll pad" hidden>
+      <div id="ctxbar"></div><ul id="ctxlist" class="list"></ul>
+      <button id="compact">Compact history</button>
+    </section>
+    <section data-pane="engine" class="scroll pad" hidden>
+      <h3>Sampling</h3>
+      <div id="sampling" class="grid"></div>
+      <label>Stop sequences (one per line)<textarea id="stopseq" rows="2" class="mono"></textarea></label>
+      <label>GBNF grammar<textarea id="grammar" rows="3" class="mono" spellcheck="false"></textarea></label>
+      <label>JSON Schema<textarea id="schema" rows="3" class="mono" spellcheck="false"></textarea></label>
+      <p id="schema-err" class="err"></p>
+      <h3>System prompt</h3>
+      <div class="row"><select id="promptlib" class="grow" aria-label="Prompt library"></select><button id="prompt-save">Save</button><button id="prompt-del">Delete</button></div>
+      <textarea id="system" rows="4"></textarea>
+      <h3>Server</h3>
+      <div id="servers"></div>
+      <h3>Utility lab</h3>
+      <div class="row"><select id="lab-op" aria-label="Operation"><option value="tokenize">tokenize</option><option value="detokenize">detokenize</option><option value="apply-template">apply template</option><option value="infill">infill (FIM)</option><option value="v1/embeddings">embeddings</option><option value="rerank">rerank</option></select><button id="lab-run" class="grow">Run</button></div>
+      <textarea id="lab-a" rows="3" class="mono" aria-label="Input"></textarea>
+      <textarea id="lab-b" rows="2" class="mono" aria-label="Second input" hidden></textarea>
+      <pre id="lab-out"></pre>
+    </section>
+    <section data-pane="info" class="scroll pad" hidden><div id="info"></div></section>
+  </aside>
+</main>
+
+<dialog id="palette"><input id="pal-q" placeholder="Command, session, or model" aria-label="Command palette" autocomplete="off"><ul id="pal-list" class="list" role="listbox"></ul></dialog>
+<dialog id="modal"><div id="modal-body"></div><div class="row end"><button id="modal-close">Close (Esc)</button></div></dialog>
+<div id="toast" role="status"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
