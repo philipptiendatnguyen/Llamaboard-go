@@ -1,9 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -26,6 +28,13 @@ type fake struct {
 	levels []string // reasoning_effort values of the chat template
 	refuse map[string]string
 	reply  func(s *stream, req map[string]any)
+	bytes  int                       // bytes per token
+	old    bool                      // a build that cannot count whole requests
+	counts int                       // how often it was asked to
+	asleep bool                      // the loaded model sleeps until something needs it
+	woken  []string                  // models that counting or polling has brought into memory
+	extra  map[string]map[string]any // more fields for a model's list entry
+	mute   bool                      // started without --metrics
 }
 
 // stream writes one reply as server-sent events.
@@ -61,7 +70,7 @@ func (s *stream) call(name, args string) {
 
 func newFake(t *testing.T, kind string, models ...string) *fake {
 	t.Helper()
-	f := &fake{kind: kind, models: models, loaded: models[0], nctx: 4096}
+	f := &fake{kind: kind, models: models, loaded: models[0], nctx: 4096, bytes: 4}
 	f.reply = func(s *stream, _ map[string]any) { s.text("ok") }
 	f.Server = httptest.NewServer(f)
 	t.Cleanup(f.Close)
@@ -78,11 +87,18 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	llama := f.kind == "llama" || f.kind == "single"
 	f.mu.Lock()
-	loaded := f.loaded
+	if p := r.URL.Path; llama && (p == "/tokenize" || p == "/slots" || p == countPath && !f.old) { // these need the model itself
+		m, _ := in["model"].(string)
+		if m = cmp.Or(m, r.URL.Query().Get("model"), f.loaded); f.asleep || f.kind == "llama" && m != f.loaded {
+			f.loaded, f.asleep, f.woken = m, false, append(f.woken, m)
+		}
+	}
+	loaded, asleep := f.loaded, f.asleep
 	f.mu.Unlock()
 	switch p := r.URL.Path; {
 	case p == "/v1/chat/completions":
 		f.mu.Lock()
+		f.asleep = false
 		f.reqs = append(f.reqs, in)
 		if m, _ := in["model"].(string); m != "" {
 			f.loaded = m
@@ -113,7 +129,7 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out(map[string]any{"role": "router", "max_instances": 1})
 			return
 		}
-		out(map[string]any{"total_slots": 1, "model_alias": loaded, "default_generation_settings": map[string]any{"n_ctx": f.nctx},
+		out(map[string]any{"total_slots": 1, "is_sleeping": asleep, "model_alias": loaded, "default_generation_settings": map[string]any{"n_ctx": f.nctx},
 			"chat_template": "{{ enable_thinking }}<think>", "chat_template_caps": map[string]any{"reasoning_effort_levels": f.levels}})
 	case llama && p == "/models":
 		list := []any{}
@@ -121,6 +137,9 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e := map[string]any{"id": m, "context_length": f.nctx}
 			if f.kind == "llama" {
 				e["status"] = map[string]any{"value": map[bool]string{true: "loaded", false: "unloaded"}[m == loaded]}
+				if m == loaded && asleep {
+					e["status"] = map[string]any{"value": "sleeping"}
+				}
 			}
 			list = append(list, e)
 		}
@@ -141,13 +160,27 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out(map[string]any{"success": true})
 	case llama && p == "/tokenize":
 		text, _ := in["content"].(string)
-		out(map[string]any{"tokens": make([]int, len(text)/4)})
-	case llama && (p == "/health" || p == "/slots" || p == "/metrics"):
+		out(map[string]any{"tokens": make([]int, len(text)/f.bytes)})
+	case llama && p == countPath && !f.old:
+		f.mu.Lock()
+		f.counts++
+		f.mu.Unlock()
+		tools, _ := json.Marshal(in["tools"])
+		out(map[string]any{"input_tokens": (len(strings.Join(texts(in), "")) + len(tools)) / f.bytes})
+	case llama && p == "/metrics" && f.mute:
+		w.WriteHeader(501)
+	case llama && p == "/metrics":
+		io.WriteString(w, "llamacpp:requests_processing 2\n")
+	case llama && p == "/slots":
+		out([]any{map[string]any{"is_processing": true}, map[string]any{"is_processing": false}})
+	case llama && p == "/health":
 		out([]any{})
 	case f.kind == "openai" && p == "/v1/models":
 		list := []any{}
 		for _, m := range f.models {
-			list = append(list, map[string]any{"id": m, "context_length": f.nctx})
+			e := map[string]any{"id": m, "context_length": f.nctx}
+			maps.Copy(e, f.extra[m])
+			list = append(list, e)
 		}
 		out(map[string]any{"data": list})
 	case f.kind == "ollama" && p == "/api/version":

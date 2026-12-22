@@ -101,9 +101,10 @@ func runDesktop(upstream, project string) {
 			UniqueID:               "io.github.philipptiendatnguyen.llamaboard",
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) { d.show() },
 		},
-		Windows: application.WindowsOptions{WebviewUserDataPath: webviewDir(s.home)},
-		Mac:     application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
-		Linux:   application.LinuxOptions{ProgramName: "llamaboard-go"},
+		Windows: application.WindowsOptions{WebviewUserDataPath: webviewDir(s.home), AdditionalBrowserArgs: viewArgs(hardware()),
+			EnabledFeatures: []string{"NetworkServiceInProcess2"}},
+		Mac:   application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
+		Linux: application.LinuxOptions{ProgramName: "llamaboard-go"},
 		OnShutdown: func() {
 			s.launch.Close()
 			s.agents.procs.KillAll()

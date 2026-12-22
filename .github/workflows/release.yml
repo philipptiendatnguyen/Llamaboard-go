@@ -90,42 +90,21 @@ jobs:
           cat > notes.md <<'NOTES'
           Native desktop app that finds your llama.cpp server and models on launch. It also talks to Ollama and to any OpenAI-compatible server.
 
-          New in 1.1.0:
+          New in 1.2.0:
 
-          **One chat across models**
-          - Switch the model in the middle of a chat and carry on. The chat stays complete, and the next model gets the recent turns, the older ones shortened to fit, pinned facts and decisions, the plan, the files that were touched, what still fails, and a note which model wrote before.
-          - The bar above the message box (`off`, `lite`, `full`, `ultra`) sets how much history goes out word for word, and shows the tokens it saves. The Memory panel shows exactly what a model gets.
-          - Every reply keeps its model, effort, speed and token counts. Project notes can be searched, edited, reset, and pinned into every chat.
+          **Effort follows the free context**
+          - Low, Medium, High, Extra and Max let the model think with up to 15, 35, 60, 80 and 100 % of the context that is free for it, after the prompt, the history and room for a complete answer. The old fixed share and the 65,536 token limit are gone.
+          - The model picker shows the numbers for your next message: free context, thinking cap, answer reserve and the time if all of it is used. They shrink as the chat grows. The cap is a ceiling: a model that is done stops earlier.
+          - In a nearly full context the model answers without thinking instead of losing history.
+          - Where a server takes no hard limit, the list says so instead of showing a number. Settings can hold a limit of your own.
 
-          **Model, effort, Ultracode**
-          - Model picker with search, quantisation, size, context and state. It loads and unloads models where the server can.
-          - Effort from Low to Max sets the reasoning, the room for the answer and the tool steps, as far as the model supports it. Hover over a tier to read what is really sent.
-          - Ultracode plans a big task, works through the plan, checks the result and reports. Esc stops it.
+          **Much less memory**
+          - A model the app starts itself no longer keeps a second copy of its weights on computers with 16 GB or less. With a 3B model the total in Task Manager fell from about 1,560 MB to about 253 MB on the test computer. Replies can be a little slower: short tests on a busy computer were not conclusive.
+          - The model leaves the memory after 10 minutes without work and comes back with the next message, which then takes a few seconds longer. The time can be changed in Settings, Performance; 0 keeps the model loaded.
+          - Long chats keep only the messages near the visible part in the page. With a 50-turn chat the window took about 130 MB instead of 206 MB on the test computer (Windows).
+          - Servers that were already running keep their own settings.
 
-          **Servers**
-          - Several servers next to each other: llama.cpp, Ollama and OpenAI-compatible, with state, ping and optional prices. Keys can stay in environment variables.
-          - Reconnects on its own, waits for a model that is loading, and gives up on a silent server after a limit you set.
-
-          **Numbers**
-          - Live speed (smoothed and peak), time to first token, context use with warnings at 80 % and 95 %, prompt cache hits, time and cost. What a server does not report stays empty, and estimates carry a `~`.
-          - Monitor panel: charts of the last 60 seconds, CPU, memory, GPU, and totals per model with CSV and JSON export.
-          - Compare 2 to 4 models or presets on one prompt, and measure a model with a small benchmark.
-          - Requests panel: what was sent, the raw stream, headers, and a copy as `curl`, all without keys.
-
-          **Chat**
-          - Search through all chats, pins, tags, folders and archive. Versions of a reply, branches, edit and rerun, continue.
-          - Reasoning folds away once the answer starts, with its time and tokens. Code has its language, colours, a copy button, line numbers and wrapping.
-          - Files by drag and drop with a token count and a size guard. Pictures only when the model can read them.
-          - Sampling presets, a prompt library with `{{date}}` and `{{model}}`, and a token count before you send.
-          - Export as Markdown, text or JSON, with or without numbers. Backup and restore of the settings.
-
-          **Interface**
-          - Dark, light and system theme, accent colour, high contrast, two densities, reduced motion.
-          - `Ctrl K` finds chats, models, presets and settings. `?` lists all keys.
-          - Optional daily look for new versions, and a diagnostics file without chats, keys or addresses.
-          - Smooth at more than 200 tokens per second, and below 50 MB for the app itself on Windows. The web view of the system comes on top.
-
-          Chats and settings of 1.0.x open unchanged.
+          Chats and settings of 1.0.x and 1.1.0 open unchanged.
 
           - **Windows** (amd64): run the `.exe`. Needs the WebView2 Runtime. The file is unsigned.
           - **Linux** (amd64): `chmod +x`, then run. Needs GTK 4 and WebKitGTK 6.0.

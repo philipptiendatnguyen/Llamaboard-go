@@ -314,7 +314,7 @@ func body[T any](r *http.Request) (v T, err error) {
 func (s *Server) state() map[string]any {
 	info := s.up().last()
 	return map[string]any{"version": Version, "project": s.project(), "desktop": s.shell != nil, "endpoints": s.eps.list(),
-		"efforts": allEfforts(info), "server": info, "prefs": s.prefs.all(), "mode": s.cfg.Mode, "lan": s.lan}
+		"server": info, "prefs": s.prefs.all(), "mode": s.cfg.Mode, "lan": s.lan}
 }
 
 // sessionRoot resolves the working directory of a session id (empty id means the project).
@@ -497,6 +497,16 @@ func (s *Server) handler() http.Handler {
 	}))
 	m.HandleFunc("GET /api/sessions/{id}/memory", api(func(r *http.Request) (any, error) {
 		return s.agents.Recall(r.Context(), r.PathValue("id"), r.URL.Query().Get("agent") == "1")
+	}))
+	m.HandleFunc("POST /api/effort", api(func(r *http.Request) (any, error) { // the message to come, not sent
+		in, err := body[struct {
+			S string
+			SendReq
+		}](r)
+		if err != nil {
+			return nil, err
+		}
+		return s.agents.Budget(r.Context(), in.S, in.SendReq)
 	}))
 	m.HandleFunc("PUT /api/sessions/{id}/facts", api(func(r *http.Request) (any, error) {
 		in, err := body[[]Fact](r)

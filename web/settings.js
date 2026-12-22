@@ -96,7 +96,7 @@ function servers() {
 function performance() {
   const number = (key, or, min, max, unit = 1) => {
     const input = el('input', { type: 'number', min, max, step: 'any', value: pref(key, or) / unit, onchange: () => {
-      const v = Math.min(max, Math.max(min, Number(input.value) || or / unit));
+      const v = Math.min(max, Math.max(min, input.value === '' || isNaN(input.value) ? or / unit : Number(input.value)));
       input.value = v;
       setPref(key, v * unit);
     } });
@@ -104,7 +104,9 @@ function performance() {
   };
   const level = el('select', { 'aria-label': 'Log', onchange: () => setPref('log_level', level.value) }, ['debug', 'info', 'warn', 'error'].map(l => el('option', { value: l, selected: l === pref('log_level', 'info') }, l)));
   return [set('Ask the server for its state every … seconds', number('poll_ms', 1000, 0.5, 60, 1000), 'Speed while a reply is written does not depend on this: it comes with the reply.'), set('Measure this computer every … seconds', number('sys_ms', 2000, 1, 60, 1000), 'Only while the Monitor panel can be seen.'),
-    set('Give up on a silent server after … seconds', number('timeout_s', 300, 10, 3600), 'Reading a long prompt can take minutes on a slow computer.'), set('Log', level, 'Kept in memory and only saved with the diagnostics file.'), el('p', { class: 'muted' }, 'A minimised or hidden window asks for nothing and stops all animations.')];
+    set('Give up on a silent server after … seconds', number('timeout_s', 300, 10, 3600), 'Reading a long prompt can take minutes on a slow computer.'),
+    set('Let the model sleep after … minutes', number('idle_min', 10, 0, 1440), 'It leaves the memory until the next message, which then takes a few seconds longer. 0 keeps it. Only for the server this app starts, from its next start on.'),
+    set('Never think longer than … tokens', number('think_cap', 0, 0, 1048576), '0 sets no limit of your own: effort and the free context decide.'), set('Log', level, 'Kept in memory and only saved with the diagnostics file.'), el('p', { class: 'muted' }, 'A minimised or hidden window asks for nothing and stops all animations.')];
 }
 
 // ---- data ----

@@ -67,7 +67,7 @@ func TestScanFindsCachesAndPairsProjectors(t *testing.T) {
 		t.Fatalf("got %d models: %v", len(got), got)
 	}
 
-	ini := presetINI([]GGUF{got["llava-Q4"]})
+	ini := presetINI([]GGUF{got["llava-Q4"]}, "")
 	if !strings.HasPrefix(ini, "version = 1\n") || !strings.Contains(ini, "[llava-Q4]\nmodel = ") ||
 		!strings.Contains(ini, "\nmmproj = ") || strings.Contains(ini, `\`) {
 		t.Fatal(ini)
@@ -92,6 +92,37 @@ func TestServerArgsFollowHardwareAndHelp(t *testing.T) {
 	}
 	if discreteGPU("Available devices:\n  Vulkan0: Intel(R) UHD Graphics 770\n") {
 		t.Fatal("integrated graphics counted")
+	}
+}
+
+func TestServerIsStartedFrugally(t *testing.T) {
+	small, big := Hardware{RAM: 16 << 30}, Hardware{RAM: 64 << 30}
+	help := "-nr, --no-repack\n--cache-ram N\n--cache-disk PATH\n--cache-disk-max-size N\n--sleep-idle-seconds N\n"
+	for _, c := range []struct {
+		help string
+		hw   Hardware
+		idle int
+		want string
+	}{
+		{help, small, 10, "--no-repack --cache-ram 256 --cache-disk-max-size 1024 --sleep-idle-seconds 600"},
+		{help, big, 10, "--cache-ram 1024 --cache-disk-max-size 1024 --sleep-idle-seconds 600"},
+		{help, small, 0, "--no-repack --cache-ram 256"}, // never asleep, so nothing goes to the disk
+		{"--cache-disk-max-size N", small, 10, ""},
+		{"an old build", small, 10, ""},
+	} {
+		if got := strings.Join(frugalArgs(c.help, c.hw, c.idle), " "); got != c.want {
+			t.Errorf("got  %s\nwant %s", got, c.want)
+		}
+	}
+	if offered("--cache-disk-max-size N", "--cache-disk") != nil || offered("--cache-disk-max-size N\n--cache-disk PATH", "--cache-disk") == nil {
+		t.Error("a longer flag is another flag")
+	}
+	dir := t.TempDir()
+	ini := presetINI([]GGUF{{Name: "a", Path: "a.gguf"}, {Name: "b", Path: "b.gguf"}}, dir)
+	for _, d := range []string{"0", "1"} { // llama-server exits when the folder is missing
+		if st, err := os.Stat(filepath.Join(dir, d)); err != nil || !st.IsDir() || !strings.Contains(ini, "cache-disk = "+filepath.ToSlash(filepath.Join(dir, d))+"\n") {
+			t.Error(d, err, ini)
+		}
 	}
 }
 

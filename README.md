@@ -23,8 +23,10 @@ running `llama-server` (saved URL, ports 9931, 8080, 1234) or starts one itself 
   `lite` leaves out repeats and shortens old turns once they no longer fit, `full` keeps the recent turns and turns the
   rest into a summary, `ultra` sends the last exchange and a short capsule. The bar shows the tokens this saves. The
   Memory panel shows exactly what a model gets, and lets you edit it.
-- **Effort.** Low, Medium, High, Extra and Max set the reasoning, the room for the answer and the number of tool steps,
-  as far as the model supports it. Hover over a tier to read what is really sent.
+- **Effort.** Low, Medium, High, Extra and Max let the model think with up to 15, 35, 60, 80 and 100 % of the context
+  that is free for it, after the prompt, the history and room for a complete answer. The list shows the limit in tokens
+  for the next message, and it shrinks as the chat grows. It is a ceiling: a model that is done stops earlier. Where a
+  server takes no such limit, the list says so instead of showing a number.
 - **Ultracode** is for big tasks: the model writes a plan, works through it with the tools, checks the result and
   reports. Esc stops it, and the step limit of the effort holds.
 - **Numbers.** Speed, time to first token, context, time and cost appear while a reply is written. What a server does not
@@ -35,7 +37,9 @@ running `llama-server` (saved URL, ports 9931, 8080, 1234) or starts one itself 
 `Ctrl K` finds chats, models, presets and settings. `?` lists all keys, `/` in the message box all commands.
 
 On Windows the app itself stays below 50 MB of memory, also in a chat of 100 turns (Linux and macOS are not measured).
-The web view of the system runs in its own processes and comes on top of that.
+The web view of the system runs in its own processes and comes on top of that: about 90 to 140 MB in all on a small
+computer. A model the app starts itself keeps no second copy of its weights there and leaves the memory after 10 minutes
+without work (Settings, Performance). A server that was already running keeps its own settings.
 
 ## Server mode
 `llamaboard-go --headless --project DIR [--upstream URL]` serves the same interface over HTTP and prints the URL

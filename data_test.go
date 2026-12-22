@@ -119,7 +119,7 @@ func TestEndpoints(t *testing.T) {
 	}
 	m, err := s.look(context.Background(), id)
 	must(t, err)
-	if !m.Online || m.Info.Kind != kindOpenAI || m.Info.Model != "gpt-x" || m.Info.NCtx != 4096 || m.Info.Caps.Load || m.Key != "••••e-42" || !m.HasKey || m.Ping < 0 || len(m.Effort) != 5 {
+	if !m.Online || m.Info.Kind != kindOpenAI || m.Info.Model != "gpt-x" || m.Info.NCtx != 4096 || m.Info.Caps.Load || m.Key != "••••e-42" || !m.HasKey || m.Ping < 0 {
 		t.Fatalf("%+v", m)
 	}
 	if m, err = s.look(context.Background(), oid); err != nil || m.Info.Kind != kindOllama || !m.Info.Caps.Load || m.Info.Models[0].Quant != "Q4_K_M" || !m.Info.Think.Thinks || m.Info.Vision == nil || !*m.Info.Vision {

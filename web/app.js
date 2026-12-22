@@ -6,6 +6,7 @@ import { initPicker, openPicker, refreshInfo } from './picker.js';
 import { initChat, onDelta, onStream, onMsg, onPhase, onProgress, onTool, onStatus, stopRun, addPrompt, resolvePrompt, onAgent, renderPlan } from './chat.js';
 import { initComposer } from './composer.js';
 import { initCard } from './card.js';
+import { initBudget } from './budget.js';
 import { initSessions, hold, openSession, reloadSession, refreshSessions, newSession } from './sessions.js';
 import { initMemory } from './memory.js';
 import { initMonitor } from './monitor.js';
@@ -127,7 +128,7 @@ function keys(e) {
 // ---- start ----
 
 async function boot() {
-  for (const init of [initLayout, initPicker, initChat, initComposer, initCard, initSessions, initMemory, initMonitor, initInspect, initEngine, initIDE, initCommands, initSettings, initLab]) init();
+  for (const init of [initLayout, initPicker, initChat, initComposer, initCard, initBudget, initSessions, initMemory, initMonitor, initInspect, initEngine, initIDE, initCommands, initSettings, initLab]) init();
   $('dock-clear').onclick = () => shown('wire') ? clearRequests() : clearTerm();
   addEventListener('keydown', keys);
   document.addEventListener('visibilitychange', rest);

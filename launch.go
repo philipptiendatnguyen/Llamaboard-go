@@ -137,8 +137,14 @@ func (l *Launcher) Connect(s *Server) {
 }
 
 func (l *Launcher) start(s *Server, st appState, bin string, models []GGUF, found func(*LaunchStatus)) error {
+	help, hw, idle := runOutput(bin, "--help"), hardware(), s.prefs.num("idle_min", 10, 0, 1440)
+	cache := filepath.Join(s.home, "prompt-cache")
+	os.RemoveAll(cache) // what the last server left
+	if idle == 0 || offered(help, "--cache-disk") == nil || offered(help, "--sleep-idle-seconds") == nil {
+		cache = ""
+	}
 	preset := filepath.Join(s.home, "models.ini")
-	if err := writeAtomic(preset, []byte(presetINI(models)), 0o600); err != nil {
+	if err := writeAtomic(preset, []byte(presetINI(models, cache)), 0o600); err != nil {
 		return err
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:9931")
@@ -149,16 +155,40 @@ func (l *Launcher) start(s *Server, st appState, bin string, models []GGUF, foun
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	ln.Close()
-	args := serverArgs(bin, port, preset, runOutput(bin, "--help"), runOutput(bin, "--list-devices"), hardware())
+	url := "http://127.0.0.1:" + port
+	args := serverArgs(bin, port, preset, help, runOutput(bin, "--list-devices"), hw)
 
 	l.set("starting", "starting llama-server", found)
+	if err := l.run(url, bin, append(slices.Clone(args), frugalArgs(help, hw, idle)...)); err != nil {
+		logger.Warn("llama-server did not start with the flags that save memory", "error", err)
+		if err := writeAtomic(preset, []byte(presetINI(models, "")), 0o600); err != nil {
+			return err
+		}
+		if err := l.run(url, bin, args); err != nil {
+			return err
+		}
+	}
+	if err := s.eps.local().Set(url, ""); err != nil {
+		return err
+	}
+	model := pickModel(models, st.LastModel)
+	l.set("starting", "loading "+model, func(x *LaunchStatus) { x.Managed = true })
+	if err := s.loadModel(model); err != nil {
+		l.set("ready", "server started; loading "+model+" failed: "+redact(err.Error()))
+		return nil
+	}
+	l.set("ready", "running "+model)
+	return nil
+}
+
+// run starts the server and waits until it answers.
+func (l *Launcher) run(url, bin string, args []string) error {
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout, cmd.Stderr = &l.log, &l.log
 	cmd.WaitDelay = 2 * time.Second
 	if err := l.spawn(cmd); err != nil {
 		return err
 	}
-	url := "http://127.0.0.1:" + port
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	for !isLlama(ctx, url, "") {
@@ -171,16 +201,6 @@ func (l *Launcher) start(s *Server, st appState, bin string, models []GGUF, foun
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	if err := s.eps.local().Set(url, ""); err != nil {
-		return err
-	}
-	model := pickModel(models, st.LastModel)
-	l.set("starting", "loading "+model, func(x *LaunchStatus) { x.Managed = true })
-	if err := s.loadModel(model); err != nil {
-		l.set("ready", "server started; loading "+model+" failed: "+redact(err.Error()))
-		return nil
-	}
-	l.set("ready", "running "+model)
 	return nil
 }
 

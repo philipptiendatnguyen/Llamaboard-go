@@ -79,26 +79,21 @@ func (rt *Runtime) aim(c Choice, system string, params Params) (*run, error) {
 	if err != nil {
 		return nil, fmt.Errorf("no answer from %s: %w", up.ep.Name, err)
 	}
-	if info.Mode == "router" && c.Model != "" && c.Model != info.Model {
-		e := find(info.Models, c.Model)
-		if e.ID == "" && info.Kind != kindOpenAI {
-			return nil, fmt.Errorf("%s is not on this server", shortModel(c.Model))
-		}
-		if info.Model, info.NCtx = c.Model, e.NCtx; info.Kind != kindOpenAI {
-			info.Think = ThinkCaps{} // describes the model that is loaded now, not this one
-		}
+	if info.Mode == "router" && c.Model != "" && info.Kind != kindOpenAI && find(info.Models, c.Model).ID == "" {
+		return nil, fmt.Errorf("%s is not on this server", shortModel(c.Model))
 	}
+	info = up.about(info, c.Model)
 	return &run{rt: rt, in: SendReq{Params: params}, prompt: system, choice: c, up: up, info: info, model: info.Model,
 		effort: planEffort(c.Effort, info)}, nil
 }
 
-// ask builds a request with a single question.
+// ask builds a request with a single question. Its size is estimated: a count could make the server load the model.
 func (r *run) ask(prompt string) request {
 	msgs := []map[string]any{{"role": "user", "content": prompt}}
 	if sys := r.system(&Session{}, nil, 0); sys != "" {
 		msgs = append([]map[string]any{{"role": "system", "content": sys}}, msgs...)
 	}
-	return request{up: r.up, info: r.info, model: r.model, effort: r.effort, msgs: msgs, params: r.in.Params}
+	return request{up: r.up, info: r.info, model: r.model, effort: r.effort, msgs: msgs, params: r.in.Params, rough: true}
 }
 
 // Compare sends one prompt to several models at once and reports each lane as events.
@@ -125,8 +120,9 @@ func (rt *Runtime) Compare(prompt string, lanes []Lane) (string, error) {
 			rt.srv.bus.Emit("", "lane", data)
 		}
 		wg.Go(func() {
-			emit("start", map[string]any{"model": r.model, "endpoint": r.up.ep.Name, "note": r.effort.Note})
 			q := r.ask(prompt)
+			q.room = r.up.measure(ctxs[i], q, false)
+			emit("start", map[string]any{"model": r.model, "endpoint": r.up.ep.Name, "note": q.fitted(rt.thinkCap()).Note})
 			q.onDelta = func(text, reasoning string) { emit("delta", map[string]any{"text": text, "reasoning": reasoning}) }
 			q.onLive = func(l Live) { emit("live", map[string]any{"live": l}) }
 			m, err := rt.complete(ctxs[i], q)

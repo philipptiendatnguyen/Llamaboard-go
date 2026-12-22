@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -52,6 +53,9 @@ func (r *run) prepare(ctx context.Context) (err error) {
 		return err
 	}
 	r.model, r.effort = r.info.Model, planEffort(r.choice.Effort, r.info)
+	if r.info.Asleep {
+		r.phase("Waking " + shortModel(r.model) + "…")
+	}
 	return nil
 }
 
@@ -112,14 +116,45 @@ func (r *run) assemble(s *Session, path []*Msg, tools []ToolDef, share float64) 
 	if len(tools) > 0 {
 		notes = nil // agents read the whole project memory
 	}
-	reserve := r.effort.Reserve
-	if v, ok := r.in.Params["max_tokens"].(float64); ok && v >= 1 {
-		reserve = min(int(v), nctx/2)
-	}
+	reserve := r.reserve(nctx)
 	lacks := func(b *bool) bool { return b != nil && !*b }
-	return assemble(assembleIn{sess: s, path: path, depth: depthOr(r.choice.Memory), system: r.system(s, tools, nctx),
+	a, err := assemble(assembleIn{sess: s, path: path, depth: depthOr(r.choice.Memory), system: r.system(s, tools, nctx),
 		model: r.model, notes: notes, budget: nctx - reserve - schema, hard: nctx - schema - 64, count: count,
 		lacks: senses{sight: lacks(r.info.Vision), hearing: lacks(r.info.Audio)}})
+	a.limit = nctx - reserve/2
+	return a, err
+}
+
+// reserve is the room a request keeps free for the reply: what the user set as its limit, else enough for a
+// complete answer.
+func (r *run) reserve(nctx int) int {
+	if n := r.in.Params.longest(); n > 0 {
+		return min(n, nctx/2)
+	}
+	return r.effort.hold(nctx, r.up.counts(r.info.Kind))
+}
+
+// build assembles the next request and measures what it leaves free. History is cut by an estimate. When the
+// server counts so much more that a reply has no room, the count corrects the estimate and history is cut again.
+func (r *run) build(ctx context.Context, s *Session, tools []ToolDef, share float64) (assembled, request, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.rt.patience())
+	defer cancel()
+	began := time.Now()
+	for again := false; ; again = true {
+		a, err := r.assemble(s, s.path(s.Head), tools, share)
+		if err != nil {
+			return a, request{}, err
+		}
+		q := r.request(a, tools)
+		q.began, q.room = began, r.up.measure(ctx, q, true)
+		cut := q.room.Exact && q.room.Used > a.limit
+		if q.room.Exact {
+			r.up.learn(r.model, len(a.sent)+len(schemas(tools)), q.room.Used, cut)
+		}
+		if again || !cut {
+			return a, q, nil
+		}
+	}
 }
 
 func (r *run) request(a assembled, tools []ToolDef) request {
@@ -262,8 +297,36 @@ type request struct {
 	params  Params
 	prefill bool // the last message is the start of the reply
 	cold    bool // measure without the server's prompt cache
+	rough   bool // estimate its size instead of having the server count it
+	plain   bool // no reasoning
+	room    Room // what it leaves of the context; complete works it out when it is missing
+	began   time.Time
 	onDelta func(text, reasoning string)
 	onLive  func(Live)
+}
+
+// longest is the limit the user set for the whole reply, 0 without one.
+func (p Params) longest() int {
+	switch v := p["max_tokens"].(type) {
+	case float64:
+		return max(0, int(v))
+	case int:
+		return max(0, v)
+	}
+	return 0
+}
+
+// fitted is the effort for this one request. userCap is the user's own limit for reasoning, 0 without one.
+func (q request) fitted(userCap int) Effort {
+	longest := q.params.longest()
+	if m := q.info.MaxOut; m > 0 && (longest == 0 || m < longest) {
+		longest = m
+	}
+	if q.plain {
+		userCap = -1
+	}
+	q.info.Think = q.up.corrected(q.model, q.info.Think) // an earlier step can have shown more
+	return planEffort(q.effort.Tier, q.info).fit(q.room, q.info.Think, longest, userCap)
 }
 
 // Sampling fields: the first list works with every OpenAI-style server, the second is llama.cpp's own.
@@ -302,10 +365,8 @@ func (q request) body() map[string]any {
 	if len(q.tools) > 0 {
 		req["tools"] = q.tools
 	}
-	q.effort.apply(req, q.info.Kind)
-	if q.prefill && llama { // a reply cannot be continued with its reasoning switched on
-		delete(req, "reasoning_effort")
-		delete(req, "thinking_budget_tokens")
+	q.effort.apply(req)
+	if q.prefill && llama {
 		req["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
 	}
 	for _, k := range slices.Collect(maps.Keys(req)) {
@@ -316,8 +377,10 @@ func (q request) body() map[string]any {
 	return req
 }
 
-// optional are the fields a request can do without when a server turns them down.
-var optional = []string{"reasoning_effort", "max_tokens", "temperature", "top_p", "seed", "stop", "stream_options", "response_format"}
+// optional are the fields a request can do without when a server turns them down. The limits for reasoning come
+// first: a complaint that names one of them is not about reasoning_effort.
+var optional = []string{capLlama, capVLLM, capQwen, "enable_thinking", capOpen,
+	"reasoning_effort", "max_tokens", "temperature", "top_p", "seed", "stop", "stream_options", "response_format"}
 
 // yield gives in to a server that refuses a field and says what it did.
 func yield(req map[string]any, field string) string {
@@ -350,14 +413,64 @@ func refusedField(err error, req map[string]any) string {
 	return ""
 }
 
+var (
+	number    = regexp.MustCompile(`\d+`)
+	levelName = regexp.MustCompile(`(?i)\b(` + strings.Join(effortLevels, "|") + `)\b`)
+)
+
+// giveIn changes the field a server refused, remembers it for this model and says what it did.
+func (q request) giveIn(req map[string]any, field string, err error) string {
+	if field == "reasoning_effort" && levelName.MatchString(err.Error()) { // without a word about the value it does not know the parameter
+		level, _ := req[field].(string)
+		q.up.refuse(q.model, effortPrefix+level)
+		delete(req, field)
+		if (level == "xhigh" || level == "max") && !q.up.refuses(q.model, effortPrefix+"high") {
+			req[field] = "high"
+		}
+		return "The server refused reasoning effort " + level + "."
+	}
+	var se *statusError
+	if limit := limitIn(req, field); limit > 0 && field == q.effort.Cap && errors.As(err, &se) {
+		most := 0
+		low, _ := capRange(field)
+		for _, w := range number.FindAllString(se.Msg, -1) { // models differ in the largest limit they take, and the message names it
+			if n, _ := strconv.Atoi(w); n >= low && n < limit {
+				most = max(most, n)
+			}
+		}
+		if most > 0 {
+			q.up.refuse(q.model, capPrefix+strconv.Itoa(most))
+			setLimit(req, field, most)
+			return fmt.Sprintf("The server takes at most %d tokens for the reasoning.", most)
+		}
+	}
+	q.up.refuse(q.model, field)
+	return yield(req, field)
+}
+
+// shrink takes back room that an estimate gave to the reasoning, after the server found the request too long. It
+// reports whether there was any, so that history is only shortened when nothing else helps.
+func (q request) shrink(req map[string]any) bool {
+	limit := limitIn(req, capOpen)
+	if q.effort.Cap != capOpen || limit == 0 || q.params.longest() > 0 {
+		return false
+	}
+	delete(req, "max_tokens")
+	delete(req, capOpen)
+	if low, _ := capRange(capOpen); limit/2 >= low {
+		setLimit(req, capOpen, limit/2)
+		req["max_tokens"] = limit/2 + min(q.effort.Answer, limit/2)
+	}
+	return true
+}
+
 // open sends the request, waits while the server is starting or busy, and drops fields it refuses.
-func (rt *Runtime) open(ctx context.Context, q request, x *Exchange) (*http.Response, error) {
+func (rt *Runtime) open(ctx context.Context, q request, req map[string]any, x *Exchange) (*http.Response, error) {
 	note := func(text string) {
 		if q.sid != "" {
 			rt.srv.bus.Emit(q.sid, "phase", map[string]string{"text": text})
 		}
 	}
-	req := q.body()
 	for waits := 0; ; {
 		b, err := json.Marshal(req)
 		if err != nil {
@@ -372,18 +485,11 @@ func (rt *Runtime) open(ctx context.Context, q request, x *Exchange) (*http.Resp
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
-		if k := refusedField(err, req); k != "" { // every round removes a field, so this ends
-			if level, _ := req[k].(string); k == "reasoning_effort" {
-				q.up.refuse(q.model, effortPrefix+level)
-				delete(req, k)
-				if (level == "xhigh" || level == "max") && !q.up.refuses(q.model, effortPrefix+"high") {
-					req[k] = "high"
-				}
-				note("The server refused reasoning effort " + level + ".")
-			} else {
-				q.up.refuse(q.model, k)
-				note(yield(req, k))
-			}
+		if k := refusedField(err, req); k != "" { // every round removes or lowers a field, so this ends
+			note(q.giveIn(req, k, err))
+			continue
+		}
+		if _, long := overflow(err); long && q.shrink(req) {
 			continue
 		}
 		var se *statusError
@@ -423,25 +529,44 @@ func (t ticking) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// patience is how long a server may stay silent.
+func (rt *Runtime) patience() time.Duration {
+	return time.Duration(rt.srv.prefs.num("timeout_s", 300, 10, 3600)) * time.Second
+}
+
+// thinkCap is the user's own limit for reasoning, 0 without one.
+func (rt *Runtime) thinkCap() int { return rt.srv.prefs.num("think_cap", 0, 0, 1<<20) }
+
 // complete streams one model reply. On cancel it returns what arrived so far plus the error.
 func (rt *Runtime) complete(ctx context.Context, q request) (*Msg, error) {
 	m := &Msg{Role: "assistant", Model: q.model}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	limit := time.Duration(rt.srv.prefs.num("timeout_s", 300, 10, 3600)) * time.Second
+	limit := rt.patience()
 	idle := time.AfterFunc(limit, func() {
 		stop(fmt.Errorf("the server sent nothing for %.0f seconds; the limit is in Settings", limit.Seconds()))
 	})
 	defer idle.Stop()
 
 	mt := newMeter(time.Now)
+	if !q.began.IsZero() { // waiting for the count is waiting for the reply
+		mt.start = q.began
+	}
+	if q.room.Ctx == 0 {
+		q.room = q.up.measure(ctx, q, !q.rough && !q.prefill)
+	}
+	q.effort = q.fitted(rt.thinkCap())
+	if q.prefill && q.info.Kind == kindLlama { // a reply cannot be continued with its reasoning switched on
+		q.effort.Level, q.effort.Cap, q.effort.Control = "", "", byNothing
+	}
+	req := q.body()
 	x := rt.srv.inspect.begin(q)
 	var content, reasoning strings.Builder
 	var last Timings
 	var usage *Usage
 	finish := ""
 	calls := map[int]*ToolCall{}
-	res, err := rt.open(ctx, q, x)
+	res, err := rt.open(ctx, q, req, x)
 	if err == nil {
 		err = readSSE(ticking{res.Body, func() { idle.Reset(limit) }}, func(data []byte) error {
 			x.chunk(data)
@@ -515,6 +640,10 @@ func (rt *Runtime) complete(ctx context.Context, q request) (*Msg, error) {
 		m.Reasoning = strings.TrimSpace(m.Reasoning + "\n" + thought)
 	}
 	m.Stats = mt.stats(last, usage)
+	m.Stats.Control, m.Stats.ThinkCap = q.effort.sent(req)
+	if n := m.Stats.ThinkCap; limitIn(req, q.effort.Cap) > 0 && m.Stats.ReasonN > n+n/2+256 {
+		q.up.refuse(q.model, looseCap) // it took the limit and went past it
+	}
 	if finish == "length" {
 		m.Stats.Finish = finish
 	}
@@ -560,12 +689,12 @@ func (r *run) loop(ctx context.Context) error {
 			s.Msgs, s.Head = append(s.Msgs, m), m.ID
 		}
 		tools := r.tools(s, nil)
-		req, err := r.assemble(s, s.path(s.Head), tools, share)
+		req, q, err := r.build(ctx, s, tools, share)
 		if err != nil {
 			return err
 		}
 		saved := r.saved(ctx, req)
-		m, cerr := rt.complete(ctx, r.request(req, tools))
+		m, cerr := rt.complete(ctx, q)
 		if fit, long := overflow(cerr); long && m.Content+m.Reasoning == "" && share > .1 {
 			share *= fit // the estimate was too low: send less of the history
 			step--
@@ -649,7 +778,7 @@ func (r *run) learn(req assembled, tools []ToolDef, st *Stats) {
 			return
 		}
 	}
-	r.up.learn(r.model, len(req.sent)+len(schemas(tools)), st.PromptN+st.CacheN)
+	r.up.learn(r.model, len(req.sent)+len(schemas(tools)), st.PromptN+st.CacheN, false)
 }
 
 // schemas is the text the tool definitions add to a prompt.
@@ -750,7 +879,7 @@ func (rt *Runtime) compact(ctx context.Context, sid string) error {
 	r.phase("Writing a summary…")
 	room := r.info.budget()
 	msgs := []map[string]any{{"role": "user", "content": "Summarize this session for continuing the work: goal, decisions, files changed, open items. Be brief.\n\n" + clip(b.String(), room*2)}}
-	m, err := rt.complete(ctx, request{up: r.up, info: r.info, model: r.model, effort: planEffort("low", r.info), msgs: msgs,
+	m, err := rt.complete(ctx, request{up: r.up, info: r.info, model: r.model, msgs: msgs, rough: true, plain: true,
 		params: Params{"max_tokens": min(800, room/5), "temperature": 0.2}})
 	if err != nil {
 		return err
@@ -770,23 +899,58 @@ func (rt *Runtime) Compact(sid string) error {
 	return rt.start(sid, func(ctx context.Context) error { return rt.compact(ctx, sid) })
 }
 
-// peek is a run that is only looked at: it loads no model and works without a server.
+// peek is a run that is only looked at: it loads no model and works without a server. Without an id it is a chat
+// that does not exist yet.
 func (rt *Runtime) peek(sid string, in SendReq) (*Session, *run, error) {
-	s, err := rt.srv.store().Load(sid)
-	if err != nil {
-		return nil, nil, err
+	s, err := &Session{Meta: Meta{Root: rt.srv.project(), Mode: rt.srv.cfg.Mode}}, error(nil)
+	if sid != "" {
+		if s, err = rt.srv.store().Load(sid); err != nil {
+			return nil, nil, err
+		}
+	}
+	if in.Choice != nil {
+		if err := in.Choice.check(); err != nil {
+			return nil, nil, err
+		}
+		s.Choice = *in.Choice
 	}
 	r := rt.newRun(s, in)
 	if r.up, err = rt.srv.eps.get(r.choice.Endpoint); err != nil {
 		r.up = rt.srv.up()
 	}
-	r.info = r.up.known()
-	r.model = cmp.Or(r.choice.Model, r.info.Model)
-	if e := find(r.info.Models, r.model); r.model != r.info.Model && e.NCtx > 0 {
-		r.info.NCtx = e.NCtx
-	}
+	r.info = r.up.about(r.up.known(), r.choice.Model)
+	r.model = cmp.Or(r.info.Model, r.choice.Model)
 	r.effort = planEffort(r.choice.Effort, r.info)
 	return s, r, nil
+}
+
+// Budget works out for every tier what the next message would leave free and how the reply would share it. Only
+// the tier in use is counted by the server; the others differ from it by little, and that is estimated.
+func (rt *Runtime) Budget(ctx context.Context, sid string, in SendReq) (any, error) {
+	s, r, err := rt.peek(sid, in)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tools := r.tools(s, nil)
+	view := append(slices.Clone(s.path(s.Head)), &Msg{ID: "next", Role: "user", Content: in.Content, Attachments: in.Attachments})
+	next := func() request {
+		a, _ := r.assemble(s, view, tools, 1) // a request that is too long has no room left, and that is the answer
+		return r.request(a, tools)
+	}
+	mine := r.effort.Tier
+	q := next()
+	room, rough := r.up.measure(ctx, q, r.info.Caps.Tokenize && r.up.awake(r.model)), r.up.measure(ctx, q, false).Used
+	efforts := []Effort{}
+	for _, t := range tiers {
+		r.effort = planEffort(t.name, r.info)
+		q := next()
+		q.room = roomFor(room.Ctx, max(0, room.Used+r.up.measure(ctx, q, false).Used-rough), room.Exact)
+		efforts = append(efforts, q.fitted(rt.thinkCap()))
+	}
+	return map[string]any{"model": r.model, "known": r.info.NCtx > 0, "room": room, "limit": r.in.Params.longest(), "tier": mine, "efforts": efforts,
+		"think": r.info.Think}, nil
 }
 
 // Recall shows the shared memory of a session: what is pinned, what the next request would hold, and what
@@ -830,7 +994,7 @@ func (rt *Runtime) Recall(ctx context.Context, sid string, agent bool) (any, err
 			now = a
 		}
 	}
-	return map[string]any{"depth": depth, "model": r.model, "n_ctx": r.info.NCtx, "reserve": r.effort.Reserve, "full": full, "exact": exact,
+	return map[string]any{"depth": depth, "model": r.model, "n_ctx": r.info.NCtx, "reserve": r.reserve(r.info.budget()), "full": full, "exact": exact,
 		"modes": modes, "ledger": now.Ledger, "handoff": now.Handoff, "facts": append([]Fact{}, s.Facts...), "plan": s.Todos,
 		"files": append([]string{}, changed(path)...), "failing": append([]string{}, failing(path, nil)...)}, nil
 }

@@ -1,10 +1,10 @@
 // State and helpers every module uses. It imports nothing, so no import cycle runs through it.
 export const $ = id => document.getElementById(id);
-export const state = { info: {}, sessions: [], sess: null, running: false, busy: new Set(), tele: {}, asleep: false };
+export const state = { info: {}, sessions: [], sess: null, running: false, busy: new Set(), tele: {}, asleep: false, budget: null };
 export const sid = () => state.sess?.id || '';
 export const inWindow = location.protocol === 'wails:' || location.hostname === 'wails.localhost';
 
-// Modules announce what changed, the others listen: session, status, stream, telemetry, choice, prefs, server, tab, wake.
+// Modules announce what changed, the others listen: session, status, stream, telemetry, choice, prefs, server, budget, tab, wake.
 const watchers = {};
 export const on = (name, fn) => { (watchers[name] ||= []).push(fn); };
 export const tell = (name, data) => { for (const fn of watchers[name] || []) fn(data); };

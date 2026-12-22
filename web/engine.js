@@ -2,7 +2,7 @@
 import { $, el, text, state, sid, api, raw, guard, modal, on, later, seg, segBox } from './core.js';
 import { icon } from './icons.js';
 import { pref, setPref, FIELDS, LLAMA_ONLY, PRESETS, setPreset, presetName, prompts, savePrompt, removePrompt } from './prefs.js';
-import { choice, current, infoOf, serverView } from './picker.js';
+import { current, infoOf } from './picker.js';
 
 const sampling = () => pref('sampling', {});
 const setSampling = (key, value) => {
@@ -33,9 +33,9 @@ function checkSchema() {
 }
 
 function showSampling() {
-  const values = sampling(), name = presetName(values), effort = (serverView(choice().endpoint)?.efforts || state.info.efforts || []).find(e => e.tier === (choice().effort || 'medium'));
+  const values = sampling(), name = presetName(values);
   for (const [key, input] of Object.entries(inputs)) if (document.activeElement !== input) input.value = values[key] ?? '';
-  inputs.max_tokens.placeholder = effort?.max_tokens ? `${effort.max_tokens} by effort` : 'no limit';
+  inputs.max_tokens.placeholder = 'no limit';
   seg(presets, PRESET_ROW, name ?? '', setPreset);
   presets.classList.toggle('custom', name === null); // the values fit no preset, so none is marked
   const extended = infoOf(current().ep).caps?.extended !== false;

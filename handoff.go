@@ -118,6 +118,7 @@ type assembled struct {
 	Kept       int // turns sent word for word
 	Shortened  bool
 	full, sent string // text behind Raw and Sent, for an exact count
+	limit      int    // tokens the whole request may come to before a reply has no room
 }
 
 // assemble builds the request: instructions, shared memory, recent turns and a note where the model changed.

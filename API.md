@@ -38,7 +38,7 @@ JSON in and out. Errors are `{error}` with 400, 404 or 409 (busy).
 
 | Method, path | Body / query | Returns |
 |---|---|---|
-| GET state | | version, project, endpoints, effort tiers for the model, server info, prefs, mode |
+| GET state | | version, project, endpoints, server info, prefs, mode |
 | POST upstream | `{url,key}`, or `{name}` of a preset | state |
 | GET events | | SSE, see below |
 | **Chats** | | |
@@ -58,9 +58,10 @@ JSON in and out. Errors are `{error}` with 400, 404 or 409 (busy).
 | GET archive, POST archive/{id}/restore, DELETE archive/{id} | | DELETE removes for good |
 | POST approve / answer / bus | `{id,allow,always}` / `{id,text}` / `{to,text}` | |
 | POST count | `{s,text}` | `{n,exact}` |
+| POST effort | a message that is not sent yet, with `s` (empty for a new chat) and `choice` | `{room:{n_ctx,used,exact,margin,free},efforts:[{tier,control,think,answer,level,cap,note}],…}`; `control` is what limits the reasoning: `cap level prompt default off unknown` |
 | **Servers and models** | | |
 | GET/POST endpoints, DELETE endpoints/{id} | `{id,name,url,kind,key,n_ctx,vision,rate_in,rate_out}` | keys come back masked |
-| GET endpoints/{id}/models | | `{online,error,ping_ms,info,efforts}` |
+| GET endpoints/{id}/models | | `{online,error,ping_ms,info}` |
 | POST endpoints/{id}/use, load | `{model}` / `{model,on}` | |
 | GET/POST launch, POST launch/stop | `{url,binary,dir}` | the app's own llama-server |
 | **Numbers** | | |
@@ -94,7 +95,7 @@ numbers at most ten times a second.
 
 ## Chat files
 One JSON object per line. A message holds `id parent role content reasoning calls model endpoint effort mode auto ts` and
-`stats {prompt_n cache_n gen_n gen_tps peak_tps ttft_ms elapsed_ms reason_n reason_ms saved_n cost source}`. `source` is
+`stats {prompt_n cache_n gen_n gen_tps peak_tps ttft_ms elapsed_ms reason_n reason_ms control think_cap saved_n cost source}`. `source` is
 empty for numbers of the server, `client` for numbers measured here and `estimate` for estimated ones. Other lines hold
 the title and settings of the chat, the plan, pinned facts, file snapshots and which branch is shown.
 

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -371,7 +372,7 @@ func (u *Upstream) refuse(model, what string) {
 	if !slices.Contains(u.refused[model], what) {
 		u.refused[model] = append(u.refused[model], what)
 	}
-	u.info.Think.Refused = u.levelsRefused(u.info.Model, u.info.Think.Refused)
+	u.info.Think = u.learned(u.info.Model, u.info.Think)
 }
 
 func (u *Upstream) refuses(model, what string) bool {
@@ -380,17 +381,40 @@ func (u *Upstream) refuses(model, what string) bool {
 	return slices.Contains(u.refused[model], what)
 }
 
-const effortPrefix = "reasoning_effort="
+// Notes among the refused parameters that say more than a name.
+const (
+	effortPrefix = "reasoning_effort="
+	capPrefix    = "largest limit for the reasoning="
+	looseCap     = "a limit for the reasoning that is not kept"
+)
 
-// levelsRefused adds the effort levels learned the hard way. It needs the lock.
-func (u *Upstream) levelsRefused(model string, known []string) []string {
-	out := slices.Clone(known)
+// learned corrects what a server says about a model by what it did when asked. It needs the lock.
+func (u *Upstream) learned(model string, t ThinkCaps) ThinkCaps {
+	t.Refused = slices.Clone(t.Refused)
 	for _, r := range u.refused[model] {
-		if l, ok := strings.CutPrefix(r, effortPrefix); ok && !slices.Contains(out, l) {
-			out = append(out, l)
+		if l, ok := strings.CutPrefix(r, effortPrefix); ok && !slices.Contains(t.Refused, l) {
+			t.Refused = append(t.Refused, l)
+		}
+		if n, ok := strings.CutPrefix(r, capPrefix); ok {
+			t.Most, _ = strconv.Atoi(n)
+		}
+		if t.Cap != "" && (r == t.Cap || r == looseCap || t.Cap == capQwen && r == "enable_thinking") {
+			t.Cap, t.Loose = "", r == looseCap
+		}
+		if r == "reasoning_effort" { // not one value but the parameter itself
+			t.Refused = slices.Clone(effortLevels)
 		}
 	}
-	return out
+	t.Levels = slices.DeleteFunc(slices.Clone(t.Levels), func(l string) bool { return slices.Contains(t.Refused, l) })
+	t.Switch = t.Switch && !slices.Contains(t.Refused, "none")
+	return t
+}
+
+// corrected is learned for callers without the lock.
+func (u *Upstream) corrected(model string, t ThinkCaps) ThinkCaps {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.learned(model, t)
 }
 
 // counter is the token estimate for a model, better after its first reply.
@@ -400,8 +424,9 @@ func (u *Upstream) counter(model string) counter {
 	return counter(u.ratio[model])
 }
 
-// learn compares the bytes that were sent with the tokens the server counted.
-func (u *Upstream) learn(model string, bytes, tokens int) {
+// learn compares the bytes that were sent with the tokens the server counted. Small changes are ignored, because
+// every change can move the point where history is cut and cost the prompt cache. With cut it has to move anyway.
+func (u *Upstream) learn(model string, bytes, tokens int, cut bool) {
 	if tokens < 60 || bytes < 200 {
 		return
 	}
@@ -411,19 +436,52 @@ func (u *Upstream) learn(model string, bytes, tokens int) {
 	if u.ratio == nil {
 		u.ratio = map[string]float64{}
 	}
-	// Small changes are ignored: every change can move the point where history is cut and cost the prompt cache.
-	if old := u.ratio[model]; old == 0 || math.Abs(r/old-1) > .08 {
+	if old := u.ratio[model]; old == 0 || cut || math.Abs(r/old-1) > .08 {
 		u.ratio[model] = r
 	}
 }
 
 const countLimit = 400 << 10 // longer texts are estimated instead of sent to the tokenizer
 
-// count asks the server's tokenizer. ok is false when it has none.
+// awake reports whether a model can be asked something without being loaded or woken for it. A server that has
+// just failed to answer is not asked again at once.
+func (u *Upstream) awake(model string) bool {
+	const fresh = 15 * time.Second
+	u.mu.Lock()
+	i, old, tried := u.info, time.Since(u.infoAt) > fresh, time.Since(u.asked) < fresh
+	if old && !tried {
+		u.asked = time.Now()
+	}
+	u.mu.Unlock()
+	if old && !tried {
+		var err error
+		if i, err = u.Info(); err != nil {
+			return false
+		}
+	} else if old {
+		return false
+	}
+	switch {
+	case i.Mode == "single":
+		return !i.Asleep
+	case model == "" || model == i.Model:
+		return i.Model != "" && !i.Asleep
+	}
+	return find(i.Models, model).Status == "loaded"
+}
+
+// woke notes that a request has brought a sleeping model back.
+func (u *Upstream) woke(model string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.info.Asleep && (u.info.Mode == "single" || model == u.info.Model) {
+		u.info.Asleep, u.infoAt, u.asked = false, time.Time{}, time.Time{} // the next look at the server renews the rest
+	}
+}
+
+// count asks the server's tokenizer. ok is false when it has none, or when the model would have to be woken.
 func (u *Upstream) count(ctx context.Context, model, text string) (n int, ok bool) {
-	u.mu.RLock()
-	exact := u.info.Caps.Tokenize
-	u.mu.RUnlock()
+	exact := u.last().Caps.Tokenize && u.awake(model)
 	if text == "" {
 		return 0, exact
 	}
@@ -441,6 +499,46 @@ func (u *Upstream) count(ctx context.Context, model, text string) (n int, ok boo
 		return u.counter(model).of(text), false
 	}
 	return int(out.Tokens), true
+}
+
+const countPath = "/v1/chat/completions/input_tokens"
+
+// counts reports whether the server can count a whole request, template and tools included.
+func (u *Upstream) counts(kind string) bool { return kind == kindLlama && !u.refuses("", countPath) }
+
+// measure works out what a request leaves of the context. A server that cannot count whole requests may still
+// have a tokenizer, but what its template adds stays a guess. Counting loads or wakes the model, as the request
+// itself would; without ask the server is left alone.
+func (u *Upstream) measure(ctx context.Context, q request, ask bool) Room {
+	nctx, media := q.info.budget(), 0
+	for _, m := range q.msgs {
+		if parts, ok := m["content"].([]map[string]any); ok {
+			media += len(parts) - 1 // the first one is the text
+		}
+	}
+	if ask && media == 0 && u.counts(q.info.Kind) {
+		in := map[string]any{"model": q.model, "messages": q.msgs}
+		if len(q.tools) > 0 {
+			in["tools"] = q.tools
+		}
+		var out struct {
+			N int `json:"input_tokens"`
+		}
+		err := u.JSON(ctx, "POST", countPath, in, &out)
+		if err == nil && out.N > 0 {
+			u.woke(q.model)
+			return roomFor(nctx, out.N, true)
+		}
+		if c := statusOf(err); c == http.StatusNotFound || c == http.StatusNotImplemented {
+			u.refuse("", countPath) // an older build
+		}
+	}
+	text := flat(q.msgs) + schemas(q.tools)
+	n := u.counter(q.model).of(text)
+	if ask {
+		n, _ = u.count(ctx, q.model, text)
+	}
+	return roomFor(nctx, n+8*len(q.msgs)+media*imageTokens, false)
 }
 
 // listLen is the length of a JSON array of numbers. A long chat has a hundred thousand, and nobody needs them.
@@ -495,14 +593,14 @@ func (u *Upstream) ready(ctx context.Context, model string, note func(string)) (
 	if model = cmp.Or(model, info.Model, u.routedModel()); model == "" {
 		return info, errors.New("this server lists no models")
 	}
-	if info.Model == model && (info.Kind != kindLlama || find(info.Models, model).Status == "loaded") {
+	if info.Model == model && (info.Kind != kindLlama || find(info.Models, model).inMemory()) {
 		return info, nil
 	}
 	e := find(info.Models, model)
 	if e.ID == "" && info.Kind != kindOpenAI {
 		return info, fmt.Errorf("%s is not on this server; pick another model", shortModel(model))
 	}
-	if info.Caps.Load && e.Status != "loaded" {
+	if info.Caps.Load && !e.inMemory() {
 		note("Loading " + shortModel(model) + "…")
 		if err := u.load(ctx, model); err != nil {
 			return info, err
@@ -531,7 +629,7 @@ func (u *Upstream) load(ctx context.Context, model string) error {
 			return fmt.Errorf("%s disappeared from the server's list", shortModel(model))
 		}
 		switch st := list.Data[at].Status; {
-		case st.Value == "loaded":
+		case st.Value == "loaded" || st.Value == "sleeping":
 			return nil
 		case st.Failed:
 			return fmt.Errorf("%s could not be loaded (exit code %d): it may need more memory than is free", shortModel(model), st.Exit)
@@ -553,15 +651,6 @@ type EndpointModels struct {
 	Error  string     `json:"error,omitempty"`
 	Ping   float64    `json:"ping_ms"`
 	Info   ServerInfo `json:"info"`
-	Effort []Effort   `json:"efforts"`
-}
-
-func allEfforts(info ServerInfo) []Effort {
-	out := []Effort{}
-	for _, t := range tiers {
-		out = append(out, planEffort(t.name, info))
-	}
-	return out
 }
 
 // look asks an endpoint for its models and times a light request to it.
@@ -582,7 +671,6 @@ func (s *Server) look(ctx context.Context, id string) (EndpointModels, error) {
 		took, _, err = up.ping(ctx)
 		out.Ping = float64(took.Microseconds()) / 1000
 	}
-	out.Effort = allEfforts(out.Info)
 	if out.Online = err == nil; err != nil {
 		out.Error = redact(err.Error())
 	}

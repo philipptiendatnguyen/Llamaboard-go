@@ -374,9 +374,12 @@ type ServerInfo struct {
 	Vision    *bool          `json:"vision"`     // nil when the server does not say
 	Audio     *bool          `json:"audio"`
 	Think     ThinkCaps      `json:"think"`
+	MaxOut    int            `json:"max_out,omitempty"` // longest reply the model can write, 0 when unknown
+	Asleep    bool           `json:"asleep,omitempty"`  // the server has let go of the model until the next request
 	Caps      Caps           `json:"caps"`
 	Models    []ModelEntry   `json:"models"`
 	Details   map[string]any `json:"details,omitempty"`
+	unlisted  ThinkCaps      // for a model the list says nothing about
 }
 
 // budget is the context size to plan with when the server does not report one.
@@ -413,7 +416,12 @@ type ModelEntry struct {
 	NCtx   int    `json:"n_ctx,omitempty"`
 	NTrain int    `json:"n_ctx_train,omitempty"`
 	Vision *bool  `json:"vision,omitempty"`
+	think  ThinkCaps
+	maxOut int
 }
+
+// inMemory reports whether a model answers without being loaded first. llama-server wakes a sleeping one by itself.
+func (e ModelEntry) inMemory() bool { return e.Status == "loaded" || e.Status == "sleeping" }
 
 // flexInt reads a number that some servers send as a string, a float or null.
 type flexInt int
@@ -434,10 +442,19 @@ type modelItem struct {
 		Failed bool     `json:"failed"`
 		Exit   int      `json:"exit_code"`
 	} `json:"status"`
-	Params []string `json:"supported_parameters"` // OpenRouter
+	Owner  string   `json:"owned_by"`
+	Params []string `json:"supported_parameters"` // this and the next three: OpenRouter
 	Arch   struct {
 		Input []string `json:"input_modalities"`
 	} `json:"architecture"`
+	Top struct {
+		MaxOut flexInt `json:"max_completion_tokens"`
+	} `json:"top_provider"`
+	Reasoning *struct {
+		Efforts   []string `json:"supported_efforts"`
+		Budget    bool     `json:"supports_max_tokens"`
+		Mandatory bool     `json:"mandatory"`
+	} `json:"reasoning"`
 	Meta struct {
 		Params flexInt `json:"n_params"`
 		Size   flexInt `json:"size"`
@@ -481,6 +498,31 @@ func (m modelItem) entry(status string) ModelEntry {
 		}
 	}
 	return e
+}
+
+// think is what an OpenAI-style server says about a model's reasoning. Fields it does not know may still work, so
+// they are tried unless it lists the ones it takes.
+func (m modelItem) think(host string) ThinkCaps {
+	t := ThinkCaps{Try: true}
+	if m.Params != nil {
+		ok := slices.Contains(m.Params, "reasoning") || slices.Contains(m.Params, "reasoning_effort")
+		t = ThinkCaps{Known: true, Thinks: ok, Try: ok}
+	}
+	host = strings.ToLower(host)
+	switch r := m.Reasoning; {
+	case r != nil:
+		if t.Switch = !r.Mandatory; r.Budget {
+			t.Cap = capOpen
+		}
+		if len(r.Efforts) > 0 {
+			t.Levels, t.Try = r.Efforts, false
+		}
+	case m.Owner == "vllm":
+		t.Cap = capVLLM
+	case strings.HasSuffix(host, ".aliyuncs.com") || strings.Contains(host, "siliconflow."):
+		t.Cap = capQwen
+	}
+	return t
 }
 
 // choose settles which model unnamed requests go to: the last one while it is loaded, else a loaded
@@ -618,7 +660,7 @@ func (u *Upstream) Info() (ServerInfo, error) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	info.Think.Refused = u.levelsRefused(info.Model, info.Think.Refused)
+	info.Think = u.learned(info.Model, info.Think)
 	if u.gen == gen {
 		u.info, u.infoAt = info, time.Now()
 	}
@@ -643,6 +685,20 @@ func (u *Upstream) last() ServerInfo {
 	return u.info
 }
 
+// about is the same server seen from another of its models, as far as its list describes that one.
+func (u *Upstream) about(info ServerInfo, model string) ServerInfo {
+	if model == "" || model == info.Model || info.Mode == "single" {
+		return info
+	}
+	e := find(info.Models, model)
+	if e.ID == "" || info.Kind != kindOpenAI {
+		e.think = info.unlisted
+	}
+	info.Model, info.NCtx, info.MaxOut = model, cmp.Or(e.NCtx, u.ep.NCtx), e.maxOut
+	info.Vision, info.Audio, info.Asleep, info.Think = cmp.Or(e.Vision, u.ep.Vision), nil, e.Status == "sleeping", u.corrected(model, e.think)
+	return info
+}
+
 // known returns the last Info however old it is. Without one it asks, but does not keep asking a dead server.
 func (u *Upstream) known() ServerInfo {
 	u.mu.Lock()
@@ -662,6 +718,7 @@ type llamaProps struct {
 	Alias        string `json:"model_alias"`
 	Slots        int    `json:"total_slots"`
 	Build        string `json:"build_info"`
+	Sleeping     bool   `json:"is_sleeping"`
 	MaxInstances int    `json:"max_instances"`
 	Defaults     struct {
 		NCtx int `json:"n_ctx"`
@@ -684,12 +741,14 @@ func (p llamaProps) think() (t ThinkCaps) {
 	t.Known, t.Levels, t.Refused = true, p.Caps.Levels, p.Caps.Refused
 	t.Thinks = len(t.Levels) > 0 || thinkTemplate.MatchString(p.Template)
 	t.Switch = strings.Contains(p.Template, "enable_thinking") || slices.Contains(t.Levels, "none")
-	t.Budget = t.Thinks
+	if t.Thinks {
+		t.Cap = capLlama
+	}
 	return
 }
 
 func (u *Upstream) llamaInfo(ctx context.Context) (ServerInfo, error) {
-	info := ServerInfo{Mode: "single"}
+	info := ServerInfo{Mode: "single", unlisted: ThinkCaps{Cap: capLlama}} // the limit does no harm to a model that never reasons
 	var p llamaProps
 	if err := u.JSON(ctx, "GET", "/props", nil, &p); err != nil {
 		return info, err
@@ -701,7 +760,7 @@ func (u *Upstream) llamaInfo(ctx context.Context) (ServerInfo, error) {
 		e := m.entry("loaded")
 		if m.Status != nil {
 			info.Mode = "router"
-			if e.Status == "loaded" {
+			if e.inMemory() {
 				loaded = append(loaded, e.ID)
 			}
 			if i := slices.Index(m.Status.Args, "--model"); e.Size == 0 && i >= 0 && i+1 < len(m.Status.Args) && isLoopbackHost(u.host()) {
@@ -713,6 +772,10 @@ func (u *Upstream) llamaInfo(ctx context.Context) (ServerInfo, error) {
 		info.Models = append(info.Models, e)
 	}
 	info.Details = map[string]any{"build": p.Build}
+	if was := u.last(); was.Asleep && find(info.Models, was.Model).Status == "loading" { // waking up, and still the same
+		was.Models = info.Models
+		return was, nil
+	}
 	if p.Role == "router" || info.Mode == "router" {
 		info.Mode, info.MaxLoaded = "router", p.MaxInstances
 		active := u.choose(info.Models, loaded)
@@ -722,11 +785,11 @@ func (u *Upstream) llamaInfo(ctx context.Context) (ServerInfo, error) {
 			u.JSON(ctx, "GET", "/props"+u.query(), nil, &p)
 		}
 		e := find(info.Models, active)
-		info.NCtx, info.Vision = e.NCtx, e.Vision
+		info.NCtx, info.Vision, info.Asleep = e.NCtx, e.Vision, e.Status == "sleeping"
 	} else if info.Model = p.Alias; info.Model == "" && len(info.Models) > 0 {
 		info.Model = info.Models[0].ID
 	}
-	info.Slots, info.Think = p.Slots, p.think()
+	info.Slots, info.Think, info.Asleep = p.Slots, p.think(), info.Asleep || p.Sleeping
 	if p.Defaults.NCtx > 0 {
 		info.NCtx = p.Defaults.NCtx
 	}
@@ -816,19 +879,19 @@ func (u *Upstream) openaiInfo(ctx context.Context) (ServerInfo, error) {
 		}
 		// A server without a model list can still chat once a model name is typed in.
 	}
+	info.unlisted = modelItem{}.think(u.host())
 	for _, m := range list.Data {
-		info.Models = append(info.Models, m.entry("available"))
+		e := m.entry("available")
+		e.think, e.maxOut = m.think(u.host()), int(m.Top.MaxOut)
+		info.Models = append(info.Models, e)
 	}
 	if info.Model = u.routedModel(); info.Model == "" { // a name typed in by the user need not be listed
 		info.Model = u.choose(info.Models, nil)
 	}
-	e := find(info.Models, info.Model)
-	info.NCtx, info.Vision, info.Think.Try = e.NCtx, e.Vision, true
-	for _, m := range list.Data {
-		if m.ID == info.Model && m.Params != nil {
-			t := slices.Contains(m.Params, "reasoning") || slices.Contains(m.Params, "reasoning_effort")
-			info.Think = ThinkCaps{Known: true, Thinks: t, Try: t}
-		}
+	if e := find(info.Models, info.Model); e.ID != "" {
+		info.NCtx, info.Vision, info.Think, info.MaxOut = e.NCtx, e.Vision, e.think, e.maxOut
+	} else {
+		info.Think = info.unlisted
 	}
 	return info, nil
 }
@@ -1028,6 +1091,15 @@ func (u *Upstream) telemetry(info ServerInfo) Telemetry {
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
+	if res, err := u.do(ctx, "GET", "/metrics"+u.query(), nil); err == nil {
+		defer res.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		t.addMetrics(parseProm(string(b)))
+		return t
+	}
+	if info.Asleep { // unlike /metrics, /slots wakes a model, and asking often would never let it sleep
+		return t
+	}
 	var slots []struct {
 		Busy bool `json:"is_processing"`
 	}
@@ -1039,13 +1111,6 @@ func (u *Upstream) telemetry(info ServerInfo) Telemetry {
 			}
 		}
 	}
-	res, err := u.do(ctx, "GET", "/metrics"+u.query(), nil)
-	if err != nil {
-		return t
-	}
-	defer res.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	t.addMetrics(parseProm(string(b)))
 	return t
 }
 
@@ -1061,6 +1126,7 @@ func (t *Telemetry) addMetrics(m map[string]float64) {
 	if t.GenTPS == nil && m["predicted_tokens_seconds"] > 0 {
 		set(&t.GenTPS, "predicted_tokens_seconds")
 	}
+	t.SlotsBusy = int(m["requests_processing"])
 	set(&t.PromptSum, "prompt_tokens_total")
 	set(&t.GenSum, "tokens_predicted_total")
 	set(&t.Deferred, "requests_deferred")

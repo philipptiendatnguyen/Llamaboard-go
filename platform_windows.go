@@ -110,6 +110,20 @@ func webviewMissing() string {
 	return "Llamaboard-go needs the Microsoft Edge WebView2 Runtime.\n\nInstall it from\nhttps://developer.microsoft.com/microsoft-edge/webview2/\nand start the app again."
 }
 
+// viewArgs keeps the web view small. The first flag has it collect garbage early instead of letting 40 MB pile up
+// while a reply is written. Without DirectComposition the processor puts the picture together: that saves another
+// 30 MB and stays smooth up to about Full HD, so only small computers do it.
+func viewArgs(hw Hardware) []string {
+	args := []string{"--js-flags=--optimize-for-size,--max-semi-space-size=1"}
+	size := windows.NewLazySystemDLL("user32.dll").NewProc("GetSystemMetrics")
+	w, _, _ := size.Call(0)
+	h, _, _ := size.Call(1)
+	if hw.tight() && int32(w)*int32(h) <= 1920*1200 {
+		args = append(args, "--disable-direct-composition")
+	}
+	return args
+}
+
 // webviewDir is where the window keeps its browser data. By default that is a folder named after the program
 // file, so every download with a new version in its name would start with empty settings.
 func webviewDir(home string) string {

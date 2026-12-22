@@ -118,6 +118,8 @@ type Stats struct {
 	Chars     int     `json:"chars,omitempty"`     // characters written, reasoning included
 	Source    string  `json:"source,omitempty"`    // who measured: empty for the server, client, or estimate
 	Finish    string  `json:"finish,omitempty"`    // length when the reply hit a token limit
+	Control   string  `json:"control,omitempty"`   // what held the reasoning, as in Effort
+	ThinkCap  int     `json:"think_cap,omitempty"` // the limit for it that was sent
 	SavedN    int     `json:"saved_n,omitempty"`   // prompt tokens the session memory left out
 	SavedEst  bool    `json:"saved_est,omitempty"` // SavedN was estimated, not counted
 	Cost      float64 `json:"cost,omitempty"`      // only with a configured rate

@@ -1,7 +1,7 @@
 // Which model answers and how hard it tries: the button below the composer, its popover, and the full model list.
-import { $, el, state, api, guard, on, tell } from './core.js';
+import { $, el, text, state, api, guard, on, tell, pairs } from './core.js';
 import { icon } from './icons.js';
-import { shortModel, fileName, count, bytes, delay, rank } from './stats.js';
+import { shortModel, fileName, count, bytes, delay, rank, capLabel, budgetRows } from './stats.js';
 import { pref, setPref, mergePrefs } from './prefs.js';
 
 export const TIERS = { low: 'Low', medium: 'Medium', high: 'High', extra: 'Extra', max: 'Max' };
@@ -94,6 +94,8 @@ export const pickModel = guard(async (endpoint, model) => {
   look(endpoint).catch(() => {}); // the row says it when the server does not answer
 });
 
+const inMemory = status => status === 'loaded' || status === 'sleeping';
+
 // The router answers before it has finished, so follow the status until it arrives.
 const setLoaded = guard(async (ep, model, onoff, done) => {
   await api(`/api/endpoints/${ep}/load`, { model, on: onoff });
@@ -101,7 +103,7 @@ const setLoaded = guard(async (ep, model, onoff, done) => {
     const now = entryOf({ id: ep }, (await look(ep), model)).status;
     done();
     if (now === 'failed') throw new Error(`${shortModel(model)} could not be loaded`);
-    if (now === (onoff ? 'loaded' : 'unloaded') || now === 'available') return;
+    if ((onoff ? inMemory(now) : now === 'unloaded') || now === 'available') return;
     await new Promise(r => setTimeout(r, 1000));
   }
 });
@@ -126,7 +128,7 @@ function quick() {
   add(ep.id, model);
   if (pref('default')) add(pref('default').endpoint, pref('default').model);
   for (const p of pins()) add(p.endpoint, p.model);
-  for (const e of endpoints()) for (const m of modelsOf(e)) if (m.status === 'loaded') add(e.id, m.id);
+  for (const e of endpoints()) for (const m of modelsOf(e)) if (inMemory(m.status)) add(e.id, m.id);
   for (const m of modelsOf(ep)) if (refs.length < 5) add(ep.id, m.id);
   return refs.slice(0, 9);
 }
@@ -235,31 +237,40 @@ function modelRow(r, i, name) {
   return item(() => pickModel(r.endpoint, r.model), { role: 'menuitemradio', 'aria-checked': String(mine), 'data-key': String(i + 1), title: r.model },
     el('span', { class: 'ell' }, name(r)),
     same(pref('default'), r) && el('span', { class: 'tag' }, 'Default'),
-    m.status === 'loaded' ? el('span', { class: 'tag' }, 'Loaded') : !ep.active && el('span', { class: 'tag' }, ep.name),
+    inMemory(m.status) ? el('span', { class: 'tag' }, m.status === 'loaded' ? 'Loaded' : 'Asleep') : !ep.active && el('span', { class: 'tag' }, ep.name),
     m.n_ctx > 0 && el('span', { class: 'tag' }, count(m.n_ctx) + ' ctx'),
     mine ? el('span', { class: 'tick' }, icon('check')) : el('span', { class: 'key' }, i + 1));
 }
 
 function effortRows() {
-  const c = choice(), now = c.effort || 'medium';
-  const plans = serverView(c.endpoint)?.efforts || state.info.efforts || [];
-  const rows = plans.map(p => {
-    const byText = !p.level && !p.budget && p.tier !== 'medium';
-    return item(() => { setChoice({ effort: p.tier }); closePop(true); }, { role: 'menuitemradio', 'aria-checked': String(p.tier === now), title: p.note },
-      el('span', {}, TIERS[p.tier]), p.tier === 'medium' && el('span', { class: 'tag' }, 'Recommended'),
-      p.tier === 'max' && p.times > 1 && el('span', { class: 'tag warn' }, icon('warn'), ` up to ${p.times}× the tokens`),
-      byText && el('span', { class: 'tag' }, 'by instruction'),
-      p.tier === now && el('span', { class: 'tick' }, icon('check')));
+  const c = choice(), now = c.effort || 'medium', facts = el('div', { class: 'facts2' });
+  let at = now; // the tier the figures below the list belong to
+  const rows = Object.entries(TIERS).map(([tier, name]) => {
+    const look = () => { at = tier; fill(); };
+    return item(() => { setChoice({ effort: tier }); closePop(true); }, { role: 'menuitemradio', 'aria-checked': String(tier === now), onpointerenter: look, onfocus: look },
+      el('span', {}, name), tier === 'medium' && el('span', { class: 'tag' }, 'Recommended'), HOT.includes(tier) && hotMark(),
+      el('span', { class: 'cap muted' }), el('span', { class: 'tick' }, tier === now && icon('check')));
   });
+  const fill = showBudget = () => {
+    const b = state.budget, of = tier => b?.efforts.find(e => e.tier === tier), mine = of(at);
+    Object.keys(TIERS).forEach((tier, i) => { text(rows[i].querySelector('.cap'), capLabel(of(tier), b)); rows[i].title = of(tier)?.note || ''; });
+    if (!mine) return facts.replaceChildren(el('p', {}, 'Working out what is free…'));
+    facts.replaceChildren(el('p', {}, TIERS[at] + ' for the next message'), pairs(budgetRows(mine, b, current().model === state.tele.model && state.tele.gen_tps)),
+      el('p', {}, mine.think ? 'Ceiling only; slower if fully used.' : mine.note));
+  };
+  fill();
+  tell('budget?');
   const flip = () => {
     setChoice({ ultra: !choice().ultra });
     for (const n of $('picker').querySelectorAll('.side .big, .side .switch')) n.setAttribute('aria-checked', String(choice().ultra));
     $('picker').querySelector('[data-name=Effort] .ell').textContent = effortText(choice()).filter(Boolean).join('');
   };
-  return [el('p', {}, 'Higher effort gives deeper reasoning, slower speed, and higher token and context use.'), ...rows, el('hr'),
+  return [...rows, el('hr'), facts, el('hr'),
     item(flip, { class: 'item big', role: 'menuitemcheckbox', 'aria-checked': String(c.ultra) }, el('span', { class: 'grow' }, 'Ultracode', el('br'), el('span', { class: 'muted' }, 'Big coding tasks. The model plans and runs the workflow.')),
       el('span', { class: 'switch', 'aria-checked': String(c.ultra) }))];
 }
+
+let showBudget = () => {}; // refreshes the open effort list
 
 export function openPicker() {
   const c = choice(), refs = quick(), name = labels(refs);
@@ -272,7 +283,7 @@ export function openPicker() {
   };
   openPop($('pill'), 'Model and effort', [
     ...refs.map((r, i) => modelRow(r, i, name)), refs.length ? el('hr') : el('p', {}, 'No model yet. Start or add a server first.'),
-    more('Effort', ['Effort', el('span', { class: 'muted ell' }, effortText(c)), HOT.includes(c.effort) && hotMark()], effortRows, 300), el('hr'),
+    more('Effort', ['Effort', el('span', { class: 'muted ell' }, effortText(c)), HOT.includes(c.effort) && hotMark()], effortRows, 320), el('hr'),
     more('More models', ['More models'], moreModels, 420)]);
   look(current().ep.id).catch(() => {}); // newer facts for the next look
 }
@@ -306,12 +317,12 @@ function group(e, query, failed, draw) {
   return [head, ...found.map(m => modelLine(e, m, info, draw)), typed, note && el('p', {}, note)].filter(Boolean);
 }
 
-const STATUS = { loaded: 'loaded', loading: 'loading…', failed: 'failed to load' };
+const STATUS = { loaded: 'loaded', sleeping: 'asleep', loading: 'loading…', failed: 'failed to load' };
 function modelLine(e, m, info, draw) {
   const ref = { endpoint: e.id, model: m.id }, now = current(), isDefault = same(pref('default'), ref), pinned = pins().some(p => same(p, ref));
   const facts = [m.params, m.quant, m.n_ctx > 0 ? count(m.n_ctx) + ' ctx' : m.n_ctx_train > 0 && count(m.n_ctx_train) + ' ctx', m.size > 0 && bytes(m.size), m.vision && 'vision', STATUS[m.status]].filter(Boolean);
   const small = (name, label, pressed, run) => el('button', { type: 'button', class: 'ic', title: label, 'aria-label': label, 'aria-pressed': String(pressed), onclick: () => { run(); draw(); } }, icon(name));
-  const loaded = m.status === 'loaded';
+  const loaded = inMemory(m.status);
   return el('div', { class: 'model' },
     item(() => pickModel(e.id, m.id), { 'data-ref': e.id + m.id, title: m.id }, el('span', { class: 'grow' }, el('span', { class: 'ell' }, fileName(m.id)), el('br'), el('span', { class: 'muted' }, facts.join(' · '))),
       now.ep.id === e.id && now.model === m.id && el('span', { class: 'tick' }, icon('check'))),
@@ -331,4 +342,9 @@ export function initPicker() {
   for (const name of ['choice', 'session', 'server', 'models']) on(name, renderPill);
   on('prefs', key => { if (key === 'choice' || key === 'default') renderPill(); });
   on('telemetry', () => { if (!choice().model) renderPill(); });
+  on('budget', () => {
+    const b = state.budget, e = b?.efforts.find(e => e.tier === b.tier);
+    $('pill').title = 'Model and effort (Ctrl+Shift+M)' + (e ? '\n' + budgetRows(e, b).filter(Boolean).slice(0, 3).map(r => r.join(': ')).join('\n') : '');
+    if ($('picker').querySelector('.facts2')) showBudget();
+  });
 }

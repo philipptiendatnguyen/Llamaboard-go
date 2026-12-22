@@ -39,17 +39,47 @@ const stick = () => { chat.scrollTop = chat.scrollHeight; lastTop = chat.scrollT
 function put(m, i) {
   const n = msgNode(m, i);
   nodes.set(m.id, n);
+  near.observe(n);
   return n;
 }
 
 function drop(i) {
-  nodes.get(path[i].id)?.remove();
+  const n = nodes.get(path[i].id);
+  if (n) { near.unobserve(n); n.remove(); }
   nodes.delete(path[i].id);
+}
+
+// Only messages near the screen have content. Further away an empty box of the same height stands in for each.
+const near = new IntersectionObserver(seen => {
+  for (const { target: n, isIntersecting, boundingClientRect: r } of seen) if (isIntersecting) fill(n); else if (r.height) hollow(n, r.height);
+}, { root: chat, rootMargin: '1500px 0px' });
+
+function fill(n) {
+  if (!n.dataset.hollow) return;
+  const i = path.findIndex(m => m.id === n.dataset.id);
+  if (i < 0) return;
+  delete n.dataset.hollow;
+  n.replaceChildren(...msgNode(path[i], i).childNodes);
+  n.style.height = '';
+}
+
+const fillAll = () => { for (const n of nodes.values()) fill(n); };
+
+// hollow leaves alone what the reader has opened, marked or is playing.
+function hollow(n, height) {
+  const picked = getSelection();
+  if (n.dataset.hollow || n === nodes.get(path.at(-1)?.id) || n.contains(document.activeElement) || n.querySelector('details[open],img,audio,[data-code][aria-pressed=true]')
+    || pref('reasoning') !== 'open' && n.querySelector('.think>[aria-expanded=true]') || !picked.isCollapsed && picked.containsNode(n, true)) return;
+  n.dataset.hollow = '1';
+  n.ariaLive = 'off'; // coming back is no news for a screen reader
+  n.style.height = height + 'px';
+  n.replaceChildren();
 }
 
 function draw(start, end) {
   [from, to] = [Math.max(0, start), Math.min(path.length, end)];
   nodes.clear();
+  near.disconnect();
   log.replaceChildren(...path.length ? path.slice(from, to).map((m, i) => put(m, from + i)) : [welcome()], tail);
   showTail();
 }
@@ -210,16 +240,20 @@ function handover(m, i) {
   return j >= 0 && path[j].model !== m.model && el('p', { class: 'turn' }, `${shortModel(path[j].model)} handed over to ${shortModel(m.model)}`);
 }
 
+// held says what really limited the thinking of a reply. Older chats did not record it.
+const held = st => !st?.control ? '' : st.think_cap ? `Thinking was capped at ${count(st.think_cap)} tokens` + (st.reason_n ? `, ${count(st.reason_n)} used` : '')
+  : { level: 'The server got an effort level, no token cap', prompt: 'Guided by instructions, no cap was sent', default: 'Nothing was sent, the server decided', off: 'Thinking was off' }[st.control] || '';
+
 function badges(m) {
   const st = m.stats, out = [el('span', { title: m.model }, shortModel(m.model) || 'Assistant')];
-  if (m.effort) out.push(el('span', {}, TIERS[m.effort] + (m.mode === 'ultracode' ? ' · Ultracode' : '')));
+  if (m.effort) out.push(el('span', { title: held(st) }, TIERS[m.effort] + (m.mode === 'ultracode' ? ' · Ultracode' : '')));
   if (!st?.gen_n) return out;
   const t = tokens(st), by = st.source ? 'Measured here: this server reports no timings. ' : '';
   out.push(el('span', { title: `${by}Peak ${rate(st.peak_tps)} tok/s${st.prompt_tps ? `, prompt ${rate(st.prompt_tps)} tok/s` : ''}` }, `${rate(st.gen_tps)} tok/s`),
     el('span', { title: `Prompt ${t.prompt}${t.cache === null ? '' : `, ${t.cache}% of it from the cache`}. Written ${t.gen}.` }, `${count(t.total)} tokens`),
     el('span', { title: 'Until the first token' }, `first after ${duration(st.ttft_ms)}`), el('span', { title: 'In total' }, duration(st.elapsed_ms)));
   if (st.cost) out.push(el('span', {}, money(st.cost)));
-  if (st.finish === 'length') out.push(el('span', { class: 'warn', title: 'The reply reached the token limit. Continue, raise max_tokens, or pick a higher effort.' }, 'cut off at the token limit'));
+  if (st.finish === 'length') out.push(el('span', { class: 'warn', title: 'The reply reached the token limit. Continue, or raise max_tokens if you have set it.' }, 'cut off at the token limit'));
   return out;
 }
 
@@ -387,6 +421,7 @@ export function onMsg(m) {
     if (!mine) n.classList.add('new');
     nodes.set(m.id, n);
     tail.before(n);
+    near.observe(n);
     to++;
     if (follow) while (to - from > MAX) drop(from++);
   }
@@ -522,6 +557,10 @@ export function initChat() {
   sizes.observe(chat);
   sizes.observe(log);
   $('jump').onclick = toLatest;
+  addEventListener('keydown', e => { // to search or select all of it
+    const key = e.ctrlKey || e.metaKey ? e.key.toLowerCase() : '';
+    if (key === 'f' || e.key === 'F3' || key === 'a' && !/^(INPUT|TEXTAREA)$/.test(e.target.tagName)) fillAll();
+  });
   document.addEventListener('click', e => {
     const b = e.target.closest?.('[data-copy],[data-code]');
     if (!b) return;

@@ -159,8 +159,12 @@ func TestRequestsAdaptToTheServer(t *testing.T) {
 	if st := got.find(got.Head).Stats; st.Source != "client" || st.PromptN != 15 {
 		t.Fatalf("%+v", st)
 	}
-	if e := planEffort("high", s.up().last()); e.Level != "" || !strings.Contains(e.Note, "refuses") {
+	info := s.up().last()
+	if e := planEffort("high", info).fit(roomFor(4096, 100, false), info.Think, 0, 0); e.Level != "" || e.Control != byPrompt || !strings.Contains(e.Note, "refuses") {
 		t.Fatalf("the page must show the fallback: %+v", e)
+	}
+	if st := got.find(got.Head).Stats; st.Control != byPrompt || st.ThinkCap != 0 {
+		t.Fatalf("nothing but the instructions held this reply: %+v", st)
 	}
 }
 
@@ -407,8 +411,8 @@ func TestLab(t *testing.T) {
 	if !states["0done"] || !states["1stopped"] || states["1done"] || !states["0live"] {
 		t.Fatal(states)
 	}
-	if len(f.loads) != 0 {
-		t.Fatal("a comparison must not load models itself", f.loads)
+	if len(f.loads)+len(f.woken) != 0 {
+		t.Fatal("a comparison must not load models itself", f.loads, f.woken)
 	}
 	if got := texts(f.sent()[0])[0] + texts(f.sent()[1])[0]; !strings.Contains(got, "Be one.") {
 		t.Fatal(got)

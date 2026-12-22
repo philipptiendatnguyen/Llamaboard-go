@@ -179,14 +179,18 @@ func pickModel(models []GGUF, last string) string {
 	return best.Name
 }
 
-// presetINI registers every model for llama-server --models-preset.
-func presetINI(models []GGUF) string {
+// presetINI registers every model for llama-server --models-preset. cache is a folder for prompts that a model
+// leaves behind when it goes to sleep, or empty. Every model gets its own part of it.
+func presetINI(models []GGUF, cache string) string {
 	var b strings.Builder
 	b.WriteString("version = 1\n")
-	for _, m := range models {
+	for i, m := range models {
 		b.WriteString("\n[" + m.Name + "]\nmodel = " + filepath.ToSlash(m.Path) + "\n")
 		if m.Mmproj != "" {
 			b.WriteString("mmproj = " + filepath.ToSlash(m.Mmproj) + "\n")
+		}
+		if dir := filepath.Join(cache, strconv.Itoa(i)); cache != "" && os.MkdirAll(dir, 0o700) == nil { // it must exist
+			b.WriteString("cache-disk = " + filepath.ToSlash(dir) + "\n")
 		}
 	}
 	return b.String()
@@ -246,18 +250,46 @@ func discreteGPU(list string) bool {
 	return false
 }
 
-// serverArgs tunes the router. Flags the binary's --help does not list are left out.
+// offered returns a flag with its values if the binary's --help lists it, and nothing otherwise.
+func offered(help, flag string, v ...string) []string {
+	for rest, ok := help, true; ok; {
+		if _, rest, ok = strings.Cut(rest, flag); ok && !strings.HasPrefix(rest, "-") { // not just the start of a longer one
+			return append([]string{flag}, v...)
+		}
+	}
+	return nil
+}
+
+// tight reports a computer where a model and what surrounds it have to share little memory. "16 GB" machines
+// report a little under or over 16 GiB.
+func (h Hardware) tight() bool { return h.RAM <= 17<<30 }
+
+// frugalArgs keeps a server small. idle is the number of minutes without work after which it lets go of the model.
+func frugalArgs(help string, hw Hardware, idle int) []string {
+	old := "1024" // MB for prompts of other chats; the server's own default is 8192
+	var a []string
+	if hw.tight() {
+		old = "256"
+		a = offered(help, "--no-repack") // or it keeps most of the model a second time, in another layout
+	}
+	a = append(a, offered(help, "--cache-ram", old)...)
+	if idle > 0 && offered(help, "--sleep-idle-seconds") != nil {
+		if offered(help, "--cache-disk") != nil {
+			a = append(a, offered(help, "--cache-disk-max-size", "1024")...)
+		}
+		a = append(a, "--sleep-idle-seconds", strconv.Itoa(60*idle))
+	}
+	return a
+}
+
+// serverArgs tunes the router.
 func serverArgs(bin, port, preset, help, devices string, hw Hardware) []string {
 	var a []string
 	if isMultiTool(bin) {
 		a = []string{"serve"}
 	}
 	a = append(a, "--host", "127.0.0.1", "--port", port, "--models-preset", preset)
-	add := func(flag string, v ...string) {
-		if strings.Contains(help, flag) {
-			a = append(append(a, flag), v...)
-		}
-	}
+	add := func(flag string, v ...string) { a = append(a, offered(help, flag, v...)...) }
 	add("--models-max", "1")
 	add("--metrics")
 	add("--jinja")
@@ -265,7 +297,7 @@ func serverArgs(bin, port, preset, help, devices string, hw Hardware) []string {
 		add("--threads", strconv.Itoa(hw.Cores))
 	}
 	ctx := "8192"
-	if hw.RAM <= 17<<30 { // "16 GB" machines report a little under or over 16 GiB
+	if hw.tight() {
 		ctx = "4096"
 	}
 	add("--ctx-size", ctx)

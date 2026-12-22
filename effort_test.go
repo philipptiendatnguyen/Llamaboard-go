@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strings"
@@ -9,56 +10,49 @@ import (
 )
 
 func TestEffortMapsToWhatTheModelSupports(t *testing.T) {
-	names := []string{"low", "medium", "high", "extra", "max"}
 	for _, c := range []struct {
-		name string
-		info ServerInfo
-		want string // reasoning_effort per tier
+		name    string
+		info    ServerInfo
+		level   string // reasoning_effort per tier
+		control string
 	}{
-		{"named levels", ServerInfo{Kind: kindLlama, NCtx: 32768, Think: ThinkCaps{Known: true, Thinks: true, Levels: []string{"low", "medium", "high"}, Budget: true}}, "low medium high high high"},
-		{"all levels", ServerInfo{Kind: kindOllama, NCtx: 32768, Think: ThinkCaps{Known: true, Thinks: true, Levels: []string{"low", "medium", "high", "max"}, Switch: true}}, "low medium high high max"},
-		{"only a switch", ServerInfo{Kind: kindLlama, NCtx: 32768, Think: ThinkCaps{Known: true, Thinks: true, Switch: true, Budget: true}}, "none - - - -"},
-		{"no reasoning", ServerInfo{Kind: kindLlama, NCtx: 4096, Think: ThinkCaps{Known: true}}, "- - - - -"},
-		{"unknown remote", ServerInfo{Kind: kindOpenAI, Think: ThinkCaps{Try: true}}, "low - high xhigh xhigh"},
-		{"remote refused xhigh", ServerInfo{Kind: kindOpenAI, Think: ThinkCaps{Try: true, Refused: []string{"xhigh"}}}, "low - high high high"},
-		{"remote refused all", ServerInfo{Kind: kindOpenAI, Think: ThinkCaps{Try: true, Refused: []string{"low", "minimal", "high", "xhigh"}}}, "- - - - -"},
+		{"named levels", ServerInfo{Kind: kindLlama, NCtx: 32768, Think: ThinkCaps{Known: true, Thinks: true, Levels: []string{"low", "medium", "high"}, Cap: capLlama}},
+			"low medium high high high", "cap cap cap cap cap"},
+		{"all levels", ServerInfo{Kind: kindOllama, NCtx: 32768, Think: ThinkCaps{Known: true, Thinks: true, Levels: []string{"low", "medium", "high", "max"}, Switch: true}},
+			"low medium high high max", "level level level level level"},
+		{"only a switch", ServerInfo{Kind: kindLlama, NCtx: 32768, Think: ThinkCaps{Known: true, Thinks: true, Switch: true, Cap: capLlama}},
+			"- - - - -", "cap cap cap cap cap"},
+		{"a switch and no limit", ServerInfo{Kind: kindOllama, NCtx: 32768, Think: ThinkCaps{Known: true, Thinks: true, Switch: true}},
+			"none - - - -", "off default prompt prompt prompt"},
+		{"no reasoning", ServerInfo{Kind: kindLlama, NCtx: 4096, Think: ThinkCaps{Known: true}}, "- - - - -", "off off off off off"},
+		{"not loaded yet", ServerInfo{Kind: kindLlama, NCtx: 4096, Think: ThinkCaps{Cap: capLlama}}, "- - - - -", "unknown unknown unknown unknown unknown"},
+		{"unknown remote", ServerInfo{Kind: kindOpenAI, Think: ThinkCaps{Try: true}}, "low - high xhigh xhigh", "level default level level level"},
+		{"remote refused xhigh", ServerInfo{Kind: kindOpenAI, Think: ThinkCaps{Try: true, Refused: []string{"xhigh"}}}, "low - high high high", "level default level level level"},
+		{"remote refused all", ServerInfo{Kind: kindOpenAI, Think: ThinkCaps{Try: true, Refused: []string{"low", "minimal", "high", "xhigh"}}},
+			"- - - - -", "prompt default prompt prompt prompt"},
 	} {
-		var got []string
-		last := 0
-		for _, n := range names {
-			e := planEffort(n, c.info)
-			l := e.Level
-			if l == "" {
-				l = "-"
-			}
-			got = append(got, l)
-			if e.Reserve < last || e.Reserve > int(.63*float64(c.info.budget())) || e.Steps == 0 || e.Note == "" {
-				t.Errorf("%s/%s: %+v", c.name, n, e)
-			}
-			last = e.Reserve
+		var levels, controls []string
+		for _, tier := range tiers {
+			e := planEffort(tier.name, c.info).fit(roomFor(c.info.budget(), 100, true), c.info.Think, 0, 0)
+			levels, controls = append(levels, cmp.Or(e.Level, "-")), append(controls, e.Control)
 			req := map[string]any{}
-			e.apply(req, c.info.Kind)
-			if _, sent := req["thinking_budget_tokens"]; sent != (c.info.Think.Budget && e.Level != "none") {
-				t.Errorf("%s/%s: thinking budget sent = %v", c.name, n, sent)
+			e.apply(req)
+			if limit := limitIn(req, capLlama); limit != e.Think || (limit > 0) != (c.info.Think.Cap != "") || req["max_tokens"] != nil || e.Steps == 0 {
+				t.Errorf("%s/%s: %+v sent as %v", c.name, tier.name, e, req)
 			}
-			if _, sent := req["max_tokens"]; sent != (n == "low") {
-				t.Errorf("%s/%s: max_tokens sent = %v", c.name, n, sent)
+			if says := strings.Contains(e.Note, "at the latest"); says != (e.Think > 0) {
+				t.Errorf("%s/%s must name a limit exactly when one is sent: %s", c.name, tier.name, e.Note)
 			}
 		}
-		if s := strings.Join(got, " "); s != c.want {
-			t.Errorf("%s: got %q, want %q", c.name, s, c.want)
+		if got := strings.Join(levels, " "); got != c.level {
+			t.Errorf("%s: levels %q, want %q", c.name, got, c.level)
+		}
+		if got := strings.Join(controls, " "); got != c.control {
+			t.Errorf("%s: control %q, want %q", c.name, got, c.control)
 		}
 	}
-	req := map[string]any{"max_tokens": 77}
-	planEffort("low", ServerInfo{Kind: kindLlama, NCtx: 4096}).apply(req, kindLlama)
-	if req["max_tokens"] != 77 {
-		t.Error("a limit the user typed must win")
-	}
-	if e := planEffort("nonsense", ServerInfo{}); e.Tier != "medium" || e.Times != 1 {
+	if e := planEffort("nonsense", ServerInfo{}); e.Tier != "medium" {
 		t.Error("unknown tier must fall back to medium", e)
-	}
-	if e := planEffort("max", ServerInfo{NCtx: 4096}); e.Times != 2.5 {
-		t.Error("the multiplier must be the real one", e.Times)
 	}
 	if (Choice{Effort: "huge"}).check() == nil || (Choice{Memory: "x"}).check() == nil || (Choice{Effort: "max", Memory: "ultra"}).check() != nil {
 		t.Error("choice check")

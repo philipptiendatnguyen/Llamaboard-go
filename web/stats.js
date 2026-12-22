@@ -42,6 +42,23 @@ export function count(n) {
   return (v < 99.95 ? v.toFixed(1).replace(/\.0$/, '') : Math.round(v)) + unit;
 }
 
+// capLabel says in a few words what holds one effort tier to a limit. It names a number only when the server gets it.
+export function capLabel(e, b) {
+  if (!e || !b?.known) return e ? 'Once loaded' : '';
+  if (e.think) return `${b.room.exact ? '' : '~'}${count(e.think)} · ${Math.round(100 * e.think / b.room.n_ctx)}%`;
+  if (e.control === 'off' && b.think.known && !b.think.thinks) return e.directive ? 'Prompt-guided' : 'Does not reason';
+  return { level: 'No server cap', prompt: 'Prompt-guided', default: 'Server default', off: 'Reasoning off', unknown: 'Once loaded' }[e.control];
+}
+
+// budgetRows spells the same tier out: free room, limit, answer. tps is the speed last measured, for the time it can take.
+export function budgetRows(e, b, tps) {
+  const about = b.room.exact ? '' : '~', off = e.control === 'off';
+  return [['Free', b.known ? `${about}${count(b.room.free)} of ${count(b.room.n_ctx)}` : 'Not known'],
+    ['Thinking cap', e.think ? `${about}${count(e.think)} tokens (${Math.round(100 * e.think / b.room.n_ctx)}% of context)` : capLabel(e, b)],
+    [e.think || off ? 'Answer reserve' : 'Thinking and answer', b.known ? about + count(e.answer) : 'Not known'],
+    e.think > 0 && ['If fully used', tps ? `about ${duration(1000 * e.think / tps)} of thinking` : 'slower']];
+}
+
 export const bytes = n => n === null || n === undefined ? '—' : n < 1024 ** 2 ? `${Math.round(n / 1024)} KB` : n < 1024 ** 3 ? `${Math.round(n / 1024 ** 2)} MB` : `${(n / 1024 ** 3).toFixed(1)} GB`;
 
 // gist is the one argument that says what a tool call is about.

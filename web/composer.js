@@ -1,5 +1,5 @@
 // The message box: text, attachments, commands, history and the token estimate.
-import { $, el, text, state, sid, api, toast, guard, on, later } from './core.js';
+import { $, el, text, state, sid, api, toast, guard, on, tell, later } from './core.js';
 import { md } from './md.js';
 import { icon } from './icons.js';
 import { count, bytes } from './stats.js';
@@ -43,8 +43,12 @@ const measure = later(async () => {
   if (input.value === value) { typed = found; showEstimate(); } // else another count is on its way
 }, 400);
 
+// draft is what would be sent now. Pictures and sound only count, so their data stays here.
+export const draft = () => ({ content: input.value.trim(), attachments: files.map(f => ({ type: f.type, name: f.name, mime: f.mime, data: f.type === 'text' ? f.data : '' })) });
+
 function showEstimate() {
   const n = files.reduce((sum, f) => sum + (f.n || 0), typed.n), exact = typed.exact && files.every(f => f.exact), max = contextMax();
+  tell('typed');
   text($('est'), n ? `${exact ? '' : '~'}${count(n)} token${n === 1 ? '' : 's'}` : '');
   $('est').className = max && n > max ? 'err' : 'muted';
   $('est').title = max && n > max ? `More than the model can read at once (${count(max)})` : exact ? 'Counted by the server' : 'Estimated';
