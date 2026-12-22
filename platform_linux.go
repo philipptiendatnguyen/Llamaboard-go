@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -15,12 +14,7 @@ func startTied(cmd *exec.Cmd) (func(), error) {
 }
 
 func hardware() (hw Hardware) {
-	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
-		if f := strings.Fields(string(b)); len(f) > 1 {
-			kb, _ := strconv.ParseUint(f[1], 10, 64) // first line is MemTotal
-			hw.RAM = kb << 10
-		}
-	}
+	hw.RAM, _ = memory()
 	b, _ := os.ReadFile("/proc/cpuinfo")
 	cores, pkg := map[string]bool{}, ""
 	for _, l := range strings.Split(string(b), "\n") {

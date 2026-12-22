@@ -3,15 +3,18 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,14 +56,33 @@ func loadConfig(path string) (*Config, error) {
 	return c, nil
 }
 
-// Upstream is the active llama-server.
+// The kinds of model server the app can talk to.
+const (
+	kindLlama  = "llama.cpp"
+	kindOllama = "ollama"
+	kindOpenAI = "openai"
+)
+
+func validKind(k string) bool {
+	return k == "" || k == kindLlama || k == kindOllama || k == kindOpenAI
+}
+
+// Upstream is the connection to one model server.
 type Upstream struct {
-	mu     sync.RWMutex
-	base   *url.URL
-	key    string
-	http   *http.Client
-	last   Timings
-	routed string // loaded model of a router, sent with requests that name none
+	ep      Endpoint // how the user set it up; fixed once in use
+	mu      sync.RWMutex
+	base    *url.URL
+	key     string
+	kind    string // empty until the server has shown what it is
+	gen     int    // counts server changes, so late answers from the old one are dropped
+	http    *http.Client
+	timings Timings // of the last reply
+	routed  string  // model named in requests that name none
+	info    ServerInfo
+	infoAt  time.Time
+	asked   time.Time           // when known last had to ask
+	refused map[string][]string // by model: parameters the server turned down
+	ratio   map[string]float64  // by model: bytes per token
 }
 
 type Timings struct {
@@ -74,18 +96,29 @@ type Timings struct {
 }
 
 func NewUpstream(raw, key string) (*Upstream, error) {
-	u := &Upstream{http: &http.Client{}}
+	dial := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	u := &Upstream{http: &http.Client{Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment, DialContext: dial.DialContext, ForceAttemptHTTP2: true,
+		TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: time.Minute, MaxIdleConnsPerHost: 4}}}
 	return u, u.Set(raw, key)
 }
 
-func (u *Upstream) Set(raw, key string) error {
-	p, err := url.Parse(strings.TrimRight(raw, "/"))
+// Set switches to a server whose kind is found out on first contact.
+func (u *Upstream) Set(raw, key string) error { return u.SetKind(raw, key, "") }
+
+func (u *Upstream) SetKind(raw, key, kind string) error {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	base = strings.TrimSuffix(base, "/v1") // many clients want the version in the base URL
+	p, err := url.Parse(base)
 	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
-		return fmt.Errorf("upstream must be an http(s) URL, got %q", raw)
+		return fmt.Errorf("the server address must be an http(s) URL, got %q", raw)
 	}
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.base, u.key, u.last, u.routed = p, key, Timings{}, ""
+	u.gen++
+	u.base, u.key, u.kind, u.timings, u.routed = p, key, kind, Timings{}, ""
+	u.info, u.infoAt, u.asked, u.refused = ServerInfo{}, time.Time{}, time.Time{}, nil
+	u.mu.Unlock()
+	u.http.CloseIdleConnections()
 	return nil
 }
 
@@ -99,6 +132,13 @@ func (u *Upstream) routedModel() string {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
 	return u.routed
+}
+
+// use names a model for later requests that do not name one themselves.
+func (u *Upstream) use(model string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.routed = model
 }
 
 // query names the router's loaded model for the GET endpoints that need one.
@@ -121,12 +161,15 @@ func (u *Upstream) addModel(path string, body map[string]any) {
 
 func (u *Upstream) URL() string { b, _ := u.get(); return b.Redacted() }
 
+func (u *Upstream) host() string { b, _ := u.get(); return b.Hostname() }
+
 var proxied = []string{"/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/speech", "/v1/messages",
 	"/v1/models", "/props", "/slots", "/metrics", "/health", "/models", "/models/load", "/models/unload",
 	"/tokenize", "/detokenize", "/apply-template", "/infill", "/rerank", "/tools"}
 
 func (u *Upstream) Proxy(prefix string) http.Handler {
 	rp := &httputil.ReverseProxy{
+		Transport:     u.http.Transport,
 		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			base, key := u.get()
@@ -187,6 +230,90 @@ func (u *Upstream) routeRequest(path string, r *http.Request) {
 	}
 }
 
+// statusError is a reply outside 2xx, with the server's own explanation if it gave one.
+type statusError struct {
+	Code         int
+	Msg          string
+	Prompt, NCtx int           // llama.cpp says how far a prompt was over
+	Wait         time.Duration // Retry-After
+}
+
+func (e *statusError) Error() string {
+	switch e.Code {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Sprintf("the server refused the API key (%d): %s", e.Code, e.Msg)
+	}
+	return fmt.Sprintf("the server answered %d: %s", e.Code, e.Msg)
+}
+
+func statusOf(err error) int {
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	return 0
+}
+
+var overflowText = regexp.MustCompile(`(?i)context.{0,24}(size|length|window)|maximum context|too many tokens|prompt is too long`)
+
+// overflow reports that a prompt was too long, and the share of it that would have fitted.
+func overflow(err error) (share float64, ok bool) {
+	var se *statusError
+	switch {
+	case !errors.As(err, &se) || se.Code != 400 && se.Code != 413 && se.Code != 422:
+		return 0, false
+	case se.Prompt > 0 && se.NCtx > 0:
+		return min(.9, .92*float64(se.NCtx)/float64(se.Prompt)), true
+	case overflowText.MatchString(se.Msg):
+		return .7, true
+	}
+	return 0, false
+}
+
+func newStatusError(res *http.Response, body []byte) *statusError {
+	e := &statusError{Code: res.StatusCode, Msg: explain(res.StatusCode, body)}
+	var v struct {
+		Error struct {
+			Prompt int `json:"n_prompt_tokens"`
+			NCtx   int `json:"n_ctx"`
+		}
+	}
+	if json.Unmarshal(body, &v) == nil {
+		e.Prompt, e.NCtx = v.Error.Prompt, v.Error.NCtx
+	}
+	if s, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && s > 0 {
+		e.Wait = time.Duration(min(s, 60)) * time.Second
+	}
+	return e
+}
+
+// explain finds the readable part of an error body.
+func explain(code int, body []byte) string {
+	var v struct {
+		Error   json.RawMessage
+		Detail  any
+		Message string
+	}
+	if json.Unmarshal(body, &v) == nil {
+		var inner struct{ Message string }
+		var text string
+		switch {
+		case json.Unmarshal(v.Error, &inner) == nil && inner.Message != "":
+			return redact(clip(inner.Message, 600))
+		case json.Unmarshal(v.Error, &text) == nil && text != "":
+			return redact(clip(text, 600))
+		case v.Message != "":
+			return redact(clip(v.Message, 600))
+		case v.Detail != nil:
+			return redact(clip(fmt.Sprint(v.Detail), 600))
+		}
+	}
+	if s := strings.TrimSpace(string(body)); s != "" && s[0] != '<' { // an HTML page explains nothing
+		return redact(clip(s, 600))
+	}
+	return http.StatusText(code)
+}
+
 func (u *Upstream) do(ctx context.Context, method, path string, in any) (*http.Response, error) {
 	base, key := u.get()
 	var rd io.Reader
@@ -194,9 +321,12 @@ func (u *Upstream) do(ctx context.Context, method, path string, in any) (*http.R
 		u.addModel(path, m)
 	}
 	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
-			return nil, err
+		b, ok := in.([]byte) // already encoded by a caller that also records it
+		if !ok {
+			var err error
+			if b, err = json.Marshal(in); err != nil {
+				return nil, err
+			}
 		}
 		rd = bytes.NewReader(b)
 	}
@@ -210,12 +340,12 @@ func (u *Upstream) do(ctx context.Context, method, path string, in any) (*http.R
 	}
 	res, err := u.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, noAnswer(base.Host, err)
 	}
 	if res.StatusCode >= 300 {
 		defer res.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 2048))
-		return nil, fmt.Errorf("llama-server %s %s: %s %s", method, path, res.Status, redact(string(b)))
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+		return res, newStatusError(res, b)
 	}
 	return res, nil
 }
@@ -226,126 +356,543 @@ func (u *Upstream) JSON(ctx context.Context, method, path string, in, out any) e
 		return err
 	}
 	defer res.Body.Close()
-	return json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(out)
+	err = json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(out)
+	var wrong *json.UnmarshalTypeError
+	if errors.As(err, &wrong) { // one odd field; the others were still read
+		return nil
+	}
+	return err
 }
 
 type ServerInfo struct {
-	Mode    string         `json:"mode"` // single | router
-	Model   string         `json:"model"`
-	NCtx    int            `json:"n_ctx"`
-	Slots   int            `json:"slots"`
-	Vision  bool           `json:"vision"`
-	Audio   bool           `json:"audio"`
-	Models  []ModelEntry   `json:"models"`
-	Details map[string]any `json:"details,omitempty"`
+	Kind      string         `json:"kind"`
+	Mode      string         `json:"mode"` // single | router
+	Model     string         `json:"model"`
+	NCtx      int            `json:"n_ctx"` // 0 when the server does not say
+	Slots     int            `json:"slots"`
+	MaxLoaded int            `json:"max_loaded"` // models kept in memory at once, 0 when unknown
+	Vision    *bool          `json:"vision"`     // nil when the server does not say
+	Audio     *bool          `json:"audio"`
+	Think     ThinkCaps      `json:"think"`
+	Caps      Caps           `json:"caps"`
+	Models    []ModelEntry   `json:"models"`
+	Details   map[string]any `json:"details,omitempty"`
+}
+
+// budget is the context size to plan with when the server does not report one.
+func (i ServerInfo) budget() int {
+	switch {
+	case i.NCtx > 0:
+		return i.NCtx
+	case i.Kind == kindOpenAI:
+		return 32768
+	}
+	return 4096
+}
+
+// Caps lists what the endpoint supports, so the page can switch off what would fail.
+type Caps struct {
+	Load     bool `json:"load"`     // load and unload models
+	Tokenize bool `json:"tokenize"` // exact token counts
+	Continue bool `json:"continue"` // can extend a finished reply
+	Extended bool `json:"extended"` // top_k, min_p, repeat_penalty, grammar
+	Timings  bool `json:"timings"`  // reports its own speeds
+}
+
+func capsOf(kind, mode string) Caps {
+	l := kind == kindLlama
+	return Caps{Load: kind == kindOllama || l && mode == "router", Tokenize: l, Continue: l, Extended: l, Timings: l}
 }
 
 type ModelEntry struct {
 	ID     string `json:"id"`
-	Status string `json:"status"`
+	Status string `json:"status"` // loaded | unloaded | loading | available ...
+	Quant  string `json:"quant,omitempty"`
+	Params string `json:"params,omitempty"`
+	Size   int64  `json:"size,omitempty"` // bytes on disk
+	NCtx   int    `json:"n_ctx,omitempty"`
+	NTrain int    `json:"n_ctx_train,omitempty"`
+	Vision *bool  `json:"vision,omitempty"`
 }
 
-// Info auto-detects single vs router mode.
-func (u *Upstream) Info() (ServerInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	info := ServerInfo{Mode: "single", NCtx: 4096}
-	type props struct {
-		Role     string `json:"role"`
-		Alias    string `json:"model_alias"`
-		Slots    int    `json:"total_slots"`
-		Build    string `json:"build_info"`
-		Defaults struct {
-			NCtx int `json:"n_ctx"`
-		} `json:"default_generation_settings"`
-		Modalities struct{ Vision, Audio bool } `json:"modalities"`
+// flexInt reads a number that some servers send as a string, a float or null.
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(b []byte) error {
+	if v, err := strconv.ParseFloat(strings.Trim(string(b), `"`), 64); err == nil && v > 0 && v < 1<<50 {
+		*f = flexInt(v)
 	}
-	var p props
-	if err := u.JSON(ctx, "GET", "/props", nil, &p); err != nil {
+	return nil
+}
+
+// modelItem is one entry of a model list, with the fields different servers use for the same facts.
+type modelItem struct {
+	ID     string `json:"id"`
+	Status *struct {
+		Value  string   `json:"value"`
+		Args   []string `json:"args"`
+		Failed bool     `json:"failed"`
+		Exit   int      `json:"exit_code"`
+	} `json:"status"`
+	Params []string `json:"supported_parameters"` // OpenRouter
+	Arch   struct {
+		Input []string `json:"input_modalities"`
+	} `json:"architecture"`
+	Meta struct {
+		Params flexInt `json:"n_params"`
+		Size   flexInt `json:"size"`
+		FType  string  `json:"ftype"`
+		NCtx   flexInt `json:"n_ctx"`
+		NTrain flexInt `json:"n_ctx_train"`
+	} `json:"meta"`
+	Length flexInt `json:"context_length"`     // llama.cpp router, OpenRouter
+	MaxLen flexInt `json:"max_model_len"`      // vLLM
+	MaxCtx flexInt `json:"max_context_length"` // LM Studio, Mistral
+	Window flexInt `json:"context_window"`     // Groq
+}
+
+type modelList struct {
+	Data []modelItem `json:"data"`
+}
+
+func compactCount(n int) string {
+	if n >= 1e9 {
+		return strconv.FormatFloat(float64(n)/1e9, 'f', 1, 64) + "B"
+	}
+	return strconv.Itoa(n/1e6) + "M"
+}
+
+var quantName = strings.NewReplacer(" - Medium", "_M", " - Small", "_S", " - Large", "_L")
+
+func (m modelItem) entry(status string) ModelEntry {
+	e := ModelEntry{ID: m.ID, Status: status, Quant: quantName.Replace(m.Meta.FType), Size: int64(m.Meta.Size),
+		NTrain: int(m.Meta.NTrain), NCtx: int(cmp.Or(m.Meta.NCtx, m.Length, m.MaxLen, m.MaxCtx, m.Window))}
+	if m.Meta.Params > 0 {
+		e.Params = compactCount(int(m.Meta.Params))
+	}
+	if len(m.Arch.Input) > 0 {
+		v := slices.Contains(m.Arch.Input, "image")
+		e.Vision = &v
+	}
+	if m.Status != nil {
+		e.Status = m.Status.Value
+		if m.Status.Failed {
+			e.Status = "failed"
+		}
+	}
+	return e
+}
+
+// choose settles which model unnamed requests go to: the last one while it is loaded, else a loaded
+// one, else the last one again so the next chat brings it back, else the first.
+func (u *Upstream) choose(all []ModelEntry, loaded []string) string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	switch {
+	case slices.Contains(loaded, u.routed):
+	case len(loaded) > 0:
+		u.routed = loaded[0]
+	case len(all) == 0 || slices.ContainsFunc(all, func(e ModelEntry) bool { return e.ID == u.routed }):
+	default:
+		u.routed = all[0].ID
+	}
+	return u.routed
+}
+
+func find(all []ModelEntry, id string) ModelEntry {
+	if i := slices.IndexFunc(all, func(e ModelEntry) bool { return e.ID == id }); i >= 0 {
+		return all[i]
+	}
+	return ModelEntry{}
+}
+
+// detect tells the server kinds apart by an endpoint only they have.
+func (u *Upstream) detect(ctx context.Context) (string, error) {
+	var first error
+	for _, c := range []struct{ kind, path string }{{kindLlama, "/props"}, {kindOllama, "/api/version"}, {kindOpenAI, "/v1/models"}} {
+		var v map[string]any
+		err := u.JSON(ctx, "GET", c.path, nil, &v)
+		if err == nil && v["error"] == nil && (c.kind != kindOllama || v["version"] != nil) { // LM Studio says 200 to anything
+			return c.kind, nil
+		}
+		code := statusOf(err)
+		if code == http.StatusUnauthorized || code == http.StatusForbidden || err != nil && code == 0 && ctx.Err() == nil && isDial(err) {
+			return "", err // a missing key or a closed port will not improve with the next guess
+		}
+		if first == nil && err != nil {
+			first = err
+		}
+	}
+	return "", cmp.Or(first, errors.New("no known model server answers at this address"))
+}
+
+func isDial(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// netError says in plain words why a request got no answer. The original error stays inside.
+type netError struct {
+	text  string
+	cause error
+}
+
+func (e *netError) Error() string { return e.text }
+func (e *netError) Unwrap() error { return e.cause }
+
+func noAnswer(host string, err error) error {
+	var dns *net.DNSError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return err
+	case errors.As(err, &dns) && dns.IsNotFound:
+		return &netError{"there is no server named " + dns.Name, err}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &netError{host + " did not answer in time", err}
+	case isDial(err):
+		return &netError{"nothing answers at " + host, err}
+	case wasCut(err):
+		return &netError{host + " closed the connection without an answer", err}
+	}
+	return err
+}
+
+// wasCut reports a connection the other side closed too early.
+func wasCut(err error) bool {
+	var op *net.OpError
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &op) && op.Op == "read"
+}
+
+func (u *Upstream) Kind(ctx context.Context) (string, error) {
+	u.mu.RLock()
+	kind, gen := u.kind, u.gen
+	u.mu.RUnlock()
+	if kind != "" {
+		return kind, nil
+	}
+	kind, err := u.detect(ctx)
+	if err != nil {
+		return "", err
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.gen == gen {
+		u.kind = kind
+	}
+	return kind, nil
+}
+
+// Info asks the server what it is, which models it has and what it supports.
+func (u *Upstream) Info() (ServerInfo, error) {
+	limit := 4 * time.Second
+	if !isLocalHost(u.host()) {
+		limit = 12 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	u.mu.RLock()
+	gen := u.gen
+	u.mu.RUnlock()
+	kind, err := u.Kind(ctx)
+	if err != nil {
+		return ServerInfo{Mode: "single"}, err
+	}
+	var info ServerInfo
+	switch kind {
+	case kindOllama:
+		info, err = u.ollamaInfo(ctx)
+	case kindOpenAI:
+		info, err = u.openaiInfo(ctx)
+	default:
+		info, err = u.llamaInfo(ctx)
+	}
+	if err != nil {
 		return info, err
 	}
-	var models struct {
-		Data []struct {
-			ID     string `json:"id"`
-			Status *struct {
-				Value string `json:"value"`
-			} `json:"status"`
-		} `json:"data"`
+	info.Kind, info.Caps = kind, capsOf(kind, info.Mode)
+	if info.NCtx == 0 {
+		info.NCtx = u.ep.NCtx
 	}
-	loaded := ""
-	if err := u.JSON(ctx, "GET", "/models", nil, &models); err == nil {
-		for _, m := range models.Data {
-			e := ModelEntry{ID: m.ID, Status: "loaded"}
-			if m.Status != nil {
-				info.Mode, e.Status = "router", m.Status.Value
-				if e.Status == "loaded" {
-					loaded = m.ID
-				}
-			}
-			info.Models = append(info.Models, e)
-		}
+	if info.Vision == nil {
+		info.Vision = u.ep.Vision
 	}
-	if p.Role == "router" {
-		info.Mode = "router"
-	}
-	if info.Mode == "router" {
-		u.mu.Lock()
-		// With nothing loaded, keep naming the last model so the next chat loads it again.
-		if loaded != "" || !slices.ContainsFunc(info.Models, func(e ModelEntry) bool { return e.ID == u.routed }) {
-			u.routed = loaded
-			if loaded == "" && len(info.Models) > 0 {
-				u.routed = info.Models[0].ID
-			}
-		}
-		u.mu.Unlock()
-		build := p.Build
-		if loaded != "" { // the router's own /props has no context size or modalities
-			var m props
-			if err := u.JSON(ctx, "GET", "/props"+u.query(), nil, &m); err == nil {
-				p = m
-			}
-		}
-		info.Model, p.Alias, p.Build = loaded, loaded, build
-	}
-	info.Model, info.Slots = p.Alias, p.Slots
-	info.Vision, info.Audio = p.Modalities.Vision, p.Modalities.Audio
-	if p.Defaults.NCtx > 0 {
-		info.NCtx = p.Defaults.NCtx
-	}
-	info.Details = map[string]any{"build": p.Build}
-	if info.Model == "" && info.Mode != "router" && len(info.Models) > 0 {
-		info.Model = info.Models[0].ID
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	info.Think.Refused = u.levelsRefused(info.Model, info.Think.Refused)
+	if u.gen == gen {
+		u.info, u.infoAt = info, time.Now()
 	}
 	return info, nil
 }
 
+// Recent returns the last Info while it is fresh, so starting a reply costs no extra round trip.
+func (u *Upstream) Recent() (ServerInfo, error) {
+	u.mu.RLock()
+	info, at := u.info, u.infoAt
+	u.mu.RUnlock()
+	if time.Since(at) < 15*time.Second {
+		return info, nil
+	}
+	return u.Info()
+}
+
+// last returns what the server said the last time it was asked, or nothing.
+func (u *Upstream) last() ServerInfo {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.info
+}
+
+// known returns the last Info however old it is. Without one it asks, but does not keep asking a dead server.
+func (u *Upstream) known() ServerInfo {
+	u.mu.Lock()
+	info, ask := u.info, u.info.Kind == "" && time.Since(u.asked) > 30*time.Second
+	if ask {
+		u.asked = time.Now()
+	}
+	u.mu.Unlock()
+	if ask {
+		info, _ = u.Info() // without a server the defaults have to do
+	}
+	return info
+}
+
+type llamaProps struct {
+	Role         string `json:"role"`
+	Alias        string `json:"model_alias"`
+	Slots        int    `json:"total_slots"`
+	Build        string `json:"build_info"`
+	MaxInstances int    `json:"max_instances"`
+	Defaults     struct {
+		NCtx int `json:"n_ctx"`
+	} `json:"default_generation_settings"`
+	Modalities *struct{ Vision, Audio bool } `json:"modalities"`
+	Template   string                        `json:"chat_template"`
+	Caps       struct {
+		Levels  []string `json:"reasoning_effort_levels"`
+		Refused []string `json:"reasoning_effort_rejected"`
+	} `json:"chat_template_caps"`
+}
+
+var thinkTemplate = regexp.MustCompile(`<think|</think|enable_thinking|reasoning_content|reasoning_effort|thinking_budget`)
+
+// think reads from the chat template whether the model reasons and what steers it.
+func (p llamaProps) think() (t ThinkCaps) {
+	if p.Template == "" && p.Caps.Levels == nil {
+		return
+	}
+	t.Known, t.Levels, t.Refused = true, p.Caps.Levels, p.Caps.Refused
+	t.Thinks = len(t.Levels) > 0 || thinkTemplate.MatchString(p.Template)
+	t.Switch = strings.Contains(p.Template, "enable_thinking") || slices.Contains(t.Levels, "none")
+	t.Budget = t.Thinks
+	return
+}
+
+func (u *Upstream) llamaInfo(ctx context.Context) (ServerInfo, error) {
+	info := ServerInfo{Mode: "single"}
+	var p llamaProps
+	if err := u.JSON(ctx, "GET", "/props", nil, &p); err != nil {
+		return info, err
+	}
+	var list modelList
+	u.JSON(ctx, "GET", "/models", nil, &list) // older servers have no list; /props is enough
+	var loaded []string
+	for _, m := range list.Data {
+		e := m.entry("loaded")
+		if m.Status != nil {
+			info.Mode = "router"
+			if e.Status == "loaded" {
+				loaded = append(loaded, e.ID)
+			}
+			if i := slices.Index(m.Status.Args, "--model"); e.Size == 0 && i >= 0 && i+1 < len(m.Status.Args) && isLoopbackHost(u.host()) {
+				if st, err := os.Stat(m.Status.Args[i+1]); err == nil {
+					e.Size = st.Size()
+				}
+			}
+		}
+		info.Models = append(info.Models, e)
+	}
+	info.Details = map[string]any{"build": p.Build}
+	if p.Role == "router" || info.Mode == "router" {
+		info.Mode, info.MaxLoaded = "router", p.MaxInstances
+		active := u.choose(info.Models, loaded)
+		p = llamaProps{} // the router's own answer has no context size or modalities
+		if slices.Contains(loaded, active) {
+			info.Model = active
+			u.JSON(ctx, "GET", "/props"+u.query(), nil, &p)
+		}
+		e := find(info.Models, active)
+		info.NCtx, info.Vision = e.NCtx, e.Vision
+	} else if info.Model = p.Alias; info.Model == "" && len(info.Models) > 0 {
+		info.Model = info.Models[0].ID
+	}
+	info.Slots, info.Think = p.Slots, p.think()
+	if p.Defaults.NCtx > 0 {
+		info.NCtx = p.Defaults.NCtx
+	}
+	if p.Modalities != nil {
+		info.Vision, info.Audio = &p.Modalities.Vision, &p.Modalities.Audio
+	}
+	return info, nil
+}
+
+func (u *Upstream) ollamaInfo(ctx context.Context) (ServerInfo, error) {
+	info := ServerInfo{Mode: "router"}
+	var tags, running struct {
+		Models []struct {
+			Name    string  `json:"name"`
+			Size    int64   `json:"size"`
+			NCtx    flexInt `json:"context_length"`
+			Details struct {
+				Params string `json:"parameter_size"`
+				Quant  string `json:"quantization_level"`
+			} `json:"details"`
+		} `json:"models"`
+	}
+	if err := u.JSON(ctx, "GET", "/api/tags", nil, &tags); err != nil {
+		return info, err
+	}
+	u.JSON(ctx, "GET", "/api/ps", nil, &running) // without it nothing is shown as loaded
+	ctxOf := map[string]int{}
+	var loaded []string
+	for _, m := range running.Models {
+		loaded, ctxOf[m.Name] = append(loaded, m.Name), int(m.NCtx)
+	}
+	for _, m := range tags.Models {
+		e := ModelEntry{ID: m.Name, Status: "unloaded", Size: m.Size, Params: m.Details.Params, Quant: m.Details.Quant}
+		if slices.Contains(loaded, m.Name) {
+			e.Status, e.NCtx = "loaded", ctxOf[m.Name]
+		}
+		info.Models = append(info.Models, e)
+	}
+	active := u.choose(info.Models, loaded)
+	info.Model, info.NCtx = active, ctxOf[active]
+	if active == "" {
+		return info, nil
+	}
+	var show struct {
+		Capabilities []string       `json:"capabilities"`
+		Info         map[string]any `json:"model_info"`
+		Thinking     *struct {
+			Values []any `json:"values"` // names of levels, or true and false
+		} `json:"thinking"`
+	}
+	if u.JSON(ctx, "POST", "/api/show", map[string]any{"model": active}, &show) == nil {
+		info.Think.Known = true
+		if show.Capabilities != nil {
+			v := slices.Contains(show.Capabilities, "vision")
+			info.Vision = &v
+		}
+		if t := &info.Think; show.Thinking != nil {
+			for _, v := range show.Thinking.Values {
+				switch v := v.(type) {
+				case string:
+					t.Levels, t.Thinks = append(t.Levels, v), true
+				case bool:
+					t.Thinks, t.Switch = t.Thinks || v, t.Switch || !v
+				}
+			}
+		} else if slices.Contains(show.Capabilities, "thinking") {
+			t.Thinks, t.Switch, t.Levels = true, true, []string{"low", "medium", "high", "max"}
+		}
+		for k, v := range show.Info {
+			if n, ok := v.(float64); ok && strings.HasSuffix(k, ".context_length") {
+				i := slices.IndexFunc(info.Models, func(e ModelEntry) bool { return e.ID == active })
+				if i >= 0 {
+					info.Models[i].NTrain = int(n)
+				}
+			}
+		}
+	}
+	return info, nil
+}
+
+func (u *Upstream) openaiInfo(ctx context.Context) (ServerInfo, error) {
+	info := ServerInfo{Mode: "router"}
+	var list modelList
+	if err := u.JSON(ctx, "GET", "/v1/models", nil, &list); err != nil {
+		if c := statusOf(err); c != http.StatusNotFound && c != http.StatusMethodNotAllowed {
+			return info, err
+		}
+		// A server without a model list can still chat once a model name is typed in.
+	}
+	for _, m := range list.Data {
+		info.Models = append(info.Models, m.entry("available"))
+	}
+	if info.Model = u.routedModel(); info.Model == "" { // a name typed in by the user need not be listed
+		info.Model = u.choose(info.Models, nil)
+	}
+	e := find(info.Models, info.Model)
+	info.NCtx, info.Vision, info.Think.Try = e.NCtx, e.Vision, true
+	for _, m := range list.Data {
+		if m.ID == info.Model && m.Params != nil {
+			t := slices.Contains(m.Params, "reasoning") || slices.Contains(m.Params, "reasoning_effort")
+			info.Think = ThinkCaps{Known: true, Thinks: t, Try: t}
+		}
+	}
+	return info, nil
+}
+
+// SetLoaded loads or unloads a model where the server can.
+func (u *Upstream) SetLoaded(ctx context.Context, model string, on bool) error {
+	kind, err := u.Kind(ctx)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case kindOllama:
+		keep := any(0)
+		if on {
+			keep = "30m"
+		}
+		return u.JSON(ctx, "POST", "/api/generate", map[string]any{"model": model, "keep_alive": keep, "stream": false}, &struct{}{})
+	case kindOpenAI:
+		return errors.New("this endpoint cannot load or unload models")
+	}
+	path, there := "/models/unload", "not running"
+	if on {
+		path, there = "/models/load", "already running"
+	}
+	err = u.JSON(ctx, "POST", path, map[string]any{"model": model}, &struct{}{})
+	if statusOf(err) == http.StatusBadRequest && strings.Contains(err.Error(), there) {
+		return nil // it is as asked; another window or the server itself was faster
+	}
+	return err
+}
+
 // readSSE calls fn for each "data:" payload until [DONE] or EOF. Multi-line data is joined.
+// One buffer serves the whole stream, so a payload is only valid during the call.
 func readSSE(r io.Reader, fn func(data []byte) error) error {
 	br := bufio.NewReaderSize(r, 64<<10)
-	var data []byte
+	var line, data []byte
 	flush := func() error {
-		if data == nil {
+		if len(data) == 0 {
 			return nil
 		}
 		d := data
-		data = nil
+		data = data[:0]
 		if string(d) == "[DONE]" {
 			return io.EOF
 		}
 		return fn(d)
 	}
 	for {
-		line, err := br.ReadBytes('\n')
-		line = bytes.TrimRight(line, "\r\n")
-		if rest, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			if data != nil {
+		part, err := br.ReadSlice('\n')
+		line = append(line, part...)
+		if len(line)+len(data) > 16<<20 {
+			return errors.New("sse event too large")
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		text := bytes.TrimRight(line, "\r\n")
+		line = line[:0]
+		if rest, ok := bytes.CutPrefix(text, []byte("data:")); ok {
+			if len(data) > 0 {
 				data = append(data, '\n')
 			}
 			data = append(data, bytes.TrimPrefix(rest, []byte(" "))...)
-			if len(data) > 16<<20 {
-				return errors.New("sse event too large")
-			}
-		} else if len(line) == 0 {
+		} else if len(text) == 0 {
 			if e := flush(); e != nil {
 				if e == io.EOF {
 					return nil
@@ -397,46 +944,75 @@ func parseProm(text string) map[string]float64 {
 }
 
 type Telemetry struct {
+	Endpoint  string   `json:"endpoint"`
 	Online    bool     `json:"online"`
+	State     string   `json:"state"`    // connected | loading | reconnecting | offline
+	RetryIn   int      `json:"retry_in"` // seconds until the next attempt
+	Error     string   `json:"error,omitempty"`
+	Kind      string   `json:"kind"`
+	Ping      *float64 `json:"ping_ms"`
 	Model     string   `json:"model"`
 	SlotsBusy int      `json:"slots_busy"`
 	Slots     int      `json:"slots"`
 	Deferred  *float64 `json:"deferred"`
-	PromptTPS *float64 `json:"prompt_tps"`
+	PromptTPS *float64 `json:"prompt_tps"` // of the last request, else the server's average
 	GenTPS    *float64 `json:"gen_tps"`
 	PromptSum *float64 `json:"prompt_total"`
 	GenSum    *float64 `json:"gen_total"`
 	Cache     *float64 `json:"cache_pct"`
 	Spec      *float64 `json:"spec_pct"`
 	NCtx      int      `json:"n_ctx"`
-	CtxUsed   int      `json:"ctx_used"`
 	RSS       uint64   `json:"rss"`
 	Launch    string   `json:"launch"`
 }
 
 func ptr(f float64) *float64 { return &f }
 
-// telemetry merges /slots and /metrics with the timings of our own requests, which work without --metrics.
+var pingPath = map[string]string{kindLlama: "/health", kindOllama: "/api/version", kindOpenAI: "/v1/models"}
+
+// ping times the lightest request a server has. A llama-server that is still loading answers 503.
+func (u *Upstream) ping(ctx context.Context) (took time.Duration, loading bool, err error) {
+	kind, err := u.Kind(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	start := time.Now()
+	res, err := u.do(ctx, "GET", pingPath[kind], nil)
+	took = time.Since(start)
+	switch code := statusOf(err); {
+	case code == http.StatusServiceUnavailable && kind == kindLlama:
+		return took, true, nil
+	case code == http.StatusNotFound || code == http.StatusMethodNotAllowed: // it did answer
+		return took, false, nil
+	case err != nil:
+		return 0, false, err
+	}
+	io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20)) // read to the end so the connection is reused
+	res.Body.Close()
+	return took, false, nil
+}
+
+// telemetry is one look at the server. A busy llama-server answers /health at once but can hold back
+// /slots and /metrics until its current batch is done, so only the ping decides whether it is online.
 func (u *Upstream) telemetry(info ServerInfo) Telemetry {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	t := Telemetry{Model: info.Model, Slots: info.Slots, NCtx: info.NCtx, RSS: rss()}
-	var slots []struct {
-		Busy bool `json:"is_processing"`
+	t := Telemetry{Endpoint: u.ep.ID, Model: info.Model, Slots: info.Slots, NCtx: info.NCtx, Kind: info.Kind, RSS: rss()}
+	limit := 3 * time.Second
+	if !isLocalHost(u.host()) {
+		limit = 10 * time.Second
 	}
-	if err := u.JSON(ctx, "GET", "/slots"+u.query(), nil, &slots); err == nil {
-		t.Online, t.Slots = true, len(slots)
-		for _, s := range slots {
-			if s.Busy {
-				t.SlotsBusy++
-			}
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	took, loading, err := u.ping(ctx)
+	cancel()
+	if err != nil {
+		t.Error = redact(err.Error())
+		return t
 	}
-	if !t.Online && info.Mode == "router" { // a router with nothing loaded has no slots
-		t.Online = u.JSON(ctx, "GET", "/health", nil, &struct{}{}) == nil
+	t.Online, t.Ping = true, ptr(float64(took.Microseconds())/1000)
+	if loading {
+		t.State = "loading"
 	}
 	u.mu.RLock()
-	last := u.last
+	last := u.timings
 	u.mu.RUnlock()
 	if last.PredN > 0 {
 		t.PromptTPS, t.GenTPS = ptr(last.PromptPS), ptr(last.PredPS)
@@ -447,73 +1023,152 @@ func (u *Upstream) telemetry(info ServerInfo) Telemetry {
 	if last.DraftN > 0 {
 		t.Spec = ptr(100 * last.DraftOK / last.DraftN)
 	}
-	if res, err := u.do(ctx, "GET", "/metrics"+u.query(), nil); err == nil {
-		defer res.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-		m := parseProm(string(b))
-		t.Online = true
-		set := func(dst **float64, k string) {
-			if v, ok := m[k]; ok {
-				*dst = ptr(v)
-			}
-		}
-		if m["prompt_tokens_seconds"] > 0 {
-			set(&t.PromptTPS, "prompt_tokens_seconds")
-		}
-		if m["predicted_tokens_seconds"] > 0 {
-			set(&t.GenTPS, "predicted_tokens_seconds")
-		}
-		set(&t.PromptSum, "prompt_tokens_total")
-		set(&t.GenSum, "tokens_predicted_total")
-		set(&t.Deferred, "requests_deferred")
-		if c, ok := m["prompt_tokens_cache_total"]; ok && c+m["prompt_tokens_total"] > 0 {
-			t.Cache = ptr(100 * c / (c + m["prompt_tokens_total"]))
-		}
-		for k, v := range m {
-			if strings.HasPrefix(k, "spec_decode_") && strings.Contains(k, "accept") && m["spec_decode_num_draft_tokens_total"] > 0 {
-				t.Spec = ptr(100 * v / m["spec_decode_num_draft_tokens_total"])
+	if info.Kind != kindLlama || loading || info.Mode == "router" && info.Model == "" {
+		return t
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	var slots []struct {
+		Busy bool `json:"is_processing"`
+	}
+	if u.JSON(ctx, "GET", "/slots"+u.query(), nil, &slots) == nil {
+		t.Slots = len(slots)
+		for _, s := range slots {
+			if s.Busy {
+				t.SlotsBusy++
 			}
 		}
 	}
+	res, err := u.do(ctx, "GET", "/metrics"+u.query(), nil)
+	if err != nil {
+		return t
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	t.addMetrics(parseProm(string(b)))
 	return t
+}
+
+func (t *Telemetry) addMetrics(m map[string]float64) {
+	set := func(dst **float64, k string) {
+		if v, ok := m[k]; ok {
+			*dst = ptr(v)
+		}
+	}
+	if t.PromptTPS == nil && m["prompt_tokens_seconds"] > 0 {
+		set(&t.PromptTPS, "prompt_tokens_seconds")
+	}
+	if t.GenTPS == nil && m["predicted_tokens_seconds"] > 0 {
+		set(&t.GenTPS, "predicted_tokens_seconds")
+	}
+	set(&t.PromptSum, "prompt_tokens_total")
+	set(&t.GenSum, "tokens_predicted_total")
+	set(&t.Deferred, "requests_deferred")
+	cached, ok := m["prompt_tokens_cached_total"]
+	if !ok {
+		cached, ok = m["prompt_tokens_cache_total"] // name used by older builds
+	}
+	if n := cached + m["prompt_tokens_total"]; ok && n > 0 {
+		t.Cache = ptr(100 * cached / n)
+	}
+	if n := m["spec_decode_num_draft_tokens_total"]; n > 0 {
+		t.Spec = ptr(100 * m["spec_decode_num_accepted_tokens_total"] / n)
+	}
 }
 
 // rememberModel keeps the model the user last loaded on a server this app runs.
 func (s *Server) rememberModel(name string) {
-	if name == "" || !s.launch.Status().Managed {
+	if name == "" || !s.launch.Status().Managed || loadState(s.home).LastModel == name {
 		return
 	}
-	if st := loadState(s.home); st.LastModel != name {
-		st.LastModel = name
-		saveState(s.home, st) // only a convenience, so a failure is not worth reporting
+	updateState(s.home, func(st *appState) { st.LastModel = name }) // only a convenience
+}
+
+const maxRetry = 15 * time.Second
+
+// watcher turns poll results into a connection state, with growing pauses while nothing answers.
+type watcher struct {
+	fails int
+	seen  bool // this server has answered before
+}
+
+func (w *watcher) next(ok bool, poll time.Duration) (state string, wait time.Duration) {
+	if ok {
+		w.fails, w.seen = 0, true
+		return "connected", poll
+	}
+	wait = min(maxRetry, time.Second<<min(w.fails, 4))
+	w.fails++
+	if w.seen && w.fails <= 5 {
+		return "reconnecting", wait
+	}
+	return "offline", wait
+}
+
+// Poke makes the connection check run now instead of at its next turn.
+func (s *Server) Poke() {
+	select {
+	case s.poke <- struct{}{}:
+	default:
 	}
 }
 
+func (s *Server) pollEvery(kind string) time.Duration {
+	poll := time.Duration(s.prefs.num("poll_ms", 1000, 500, 60000)) * time.Millisecond
+	if kind == kindOpenAI && !isLocalHost(s.up().host()) {
+		return max(poll, 30*time.Second) // someone else's server, and its model list is not free
+	}
+	return poll
+}
+
 func (s *Server) telemetryLoop() {
-	var info ServerInfo
-	var at time.Time
-	var from string
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
+	var (
+		w     watcher
+		up    *Upstream
+		gen   = -1
+		state string
+	)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-s.quit:
 			return
-		case <-tick.C:
+		case <-s.poke:
+		case <-timer.C:
 		}
-		if s.bus.Count() == 0 {
-			continue // idle: no polling, no allocations
+		if s.bus.Count() == 0 || s.hidden.Load() {
+			timer.Reset(time.Second) // nobody is looking: no requests
+			continue
 		}
-		if time.Since(at) > 10*time.Second || from != s.up.URL() {
-			info, _ = s.up.Info()
-			at, from = time.Now(), s.up.URL()
-			if info.Mode == "router" {
-				s.rememberModel(info.Model)
+		cur := s.up()
+		cur.mu.RLock()
+		now, info, at := cur.gen, cur.info, cur.infoAt // a reply that loads another model renews them
+		cur.mu.RUnlock()
+		if cur != up || now != gen {
+			up, gen, w, state = cur, now, watcher{}, ""
+		}
+		t := up.telemetry(info)
+		if t.Online && time.Since(at) > max(10*time.Second, s.pollEvery(info.Kind)) {
+			if i, err := up.Info(); err == nil {
+				info = i
+				t.Model, t.NCtx, t.Kind = info.Model, info.NCtx, info.Kind
+				if up == s.eps.local() && info.Mode == "router" && info.Kind == kindLlama {
+					s.rememberModel(info.Model)
+				}
 			}
 		}
-		t := s.up.telemetry(info)
-		t.CtxUsed = s.agents.CtxUsed()
+		next, wait := w.next(t.Online, s.pollEvery(info.Kind))
+		if t.State == "" {
+			t.State = next
+		}
+		if t.State != state {
+			logger.Info("connection", "state", t.State, "kind", t.Kind, "error", t.Error)
+			state = t.State
+		}
+		t.RetryIn = int(wait.Seconds())
 		t.Launch = s.launch.Status().Message
 		s.bus.Emit("", "telemetry", t)
+		timer.Reset(wait)
 	}
 }

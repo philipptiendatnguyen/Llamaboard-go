@@ -1,400 +1,548 @@
-// Transcript rendering, streaming, branching, composer, attachments, approvals.
-import { $, el, state, api, raw, toast, guard, modal, ensureSession, reloadSession, openSession, refreshSessions } from './app.js';
-import { md, splitThink, stableCut } from './md.js';
+// The conversation: which part of it the page holds, the reply being written, branches and message actions.
+import { $, el, text, state, sid, api, raw, toast, guard, modal, sure, on, tell, copy, download, animate } from './core.js';
+import { md, codeBlock, plain, splitThink } from './md.js';
+import { LiveText } from './stream.js';
 import { icon } from './icons.js';
-import { parseModel, duration, tokens } from './stats.js';
-import { slashList, runSlash, engineParams, systemPrompt, download } from './panels.js';
+import { shortModel, duration, count, rate, money, tokens, gist } from './stats.js';
+import { pref, samplingParams } from './prefs.js';
+import { choice, openPop, menuItem, TIERS } from './picker.js';
+import { ensureSession, reloadSession, refreshSessions, openSession, exportDialog } from './sessions.js';
+import { pinDialog } from './memory.js';
+import { openDock } from './layout.js';
 
-const WINDOW = 200; // older messages load on demand, so the DOM stays small
-let shown = WINDOW;
-let live = null; // streaming message: {node, text, think, frame}
-let attachments = [];
-let editing = null; // parent id while editing an earlier message
-let history = JSON.parse(localStorage.getItem('history') || '[]');
-let hpos = history.length;
+const MAX = 120, STEP = 40; // messages in the page at once; the others are built when they are scrolled to
+const chat = $('chat'), log = $('log');
+const tail = el('div', { id: 'tail' }); // after the messages: the plan, the reply being written or what it waits for
+const plan = el('section', { id: 'plan', 'aria-label': 'Plan' });
+const waiting = el('div', { class: 'wait' }, el('i', { class: 'pulse' }), el('span'));
 
-const chat = () => $('chat');
-const atBottom = () => chat().scrollHeight - chat().scrollTop - chat().clientHeight < 80;
-const stick = () => { chat().scrollTop = chat().scrollHeight; };
+let byId = new Map();
+let path = [], from = 0, to = 0; // the branch on screen, and the part of it that is in the page
+const nodes = new Map(); // message id to its element
+let follow = true, lastTop = 0; // whether the view sticks to the end
+let live = null; // the reply being written
+let joined = false; // it had begun before this page listened
+let answered = false; // the current run has stored a message
+let failure = ''; // why the last run stopped
+let asking = false; // a request is on its way to the app
+
+// ---- which messages are in the page ----
 
 function pathTo(head) {
-  const by = new Map(state.sess.msgs.map(m => [m.id, m]));
   const out = [];
-  for (let m = by.get(head); m && out.length <= by.size; m = by.get(m.parent)) out.push(m);
+  for (let m = byId.get(head); m && out.length <= byId.size; m = byId.get(m.parent)) out.push(m);
   return out.reverse();
 }
 
-export function renderChat() {
-  live = null;
-  const stickNow = atBottom();
-  if (!state.sess) {
-    chat().replaceChildren(el('p', { class: 'muted msg' }, 'Type a message to start a session. Ctrl+K commands, Ctrl+B rails, Ctrl+` terminal.'));
-    return;
-  }
-  const path = pathTo(state.sess.head);
-  const nodes = path.slice(-shown).map(msgNode);
-  if (path.length > shown) nodes.unshift(el('button', { onclick: () => { shown += WINDOW; renderChat(); } }, `Load ${path.length - shown} earlier`));
-  chat().replaceChildren(...nodes);
-  setRunning(state.running);
-  if (stickNow || state.running) stick();
+const stick = () => { chat.scrollTop = chat.scrollHeight; lastTop = chat.scrollTop; };
+
+function put(m, i) {
+  const n = msgNode(m, i);
+  nodes.set(m.id, n);
+  return n;
 }
 
-function siblings(m) { return state.sess.msgs.filter(x => x.parent === m.parent && x.role === m.role); }
+function drop(i) {
+  nodes.get(path[i].id)?.remove();
+  nodes.delete(path[i].id);
+}
 
-const setHead = guard(async id => {
-  await api(`/api/sessions/${state.sess.id}/head`, { id });
-  await reloadSession();
+function draw(start, end) {
+  [from, to] = [Math.max(0, start), Math.min(path.length, end)];
+  nodes.clear();
+  log.replaceChildren(...path.length ? path.slice(from, to).map((m, i) => put(m, from + i)) : [welcome()], tail);
+  showTail();
+}
+
+export function renderChat() {
+  const seen = !follow && [...log.children].find(n => n.dataset.id && n.getBoundingClientRect().bottom > chat.getBoundingClientRect().top);
+  const top = seen && seen.getBoundingClientRect().top;
+  live = null;
+  byId = new Map((state.sess?.msgs || []).map(m => [m.id, m]));
+  path = pathTo(state.sess?.head);
+  const at = seen ? path.findIndex(m => m.id === seen.dataset.id) : -1;
+  if (at < 0) return toLatest(true);
+  draw(at - STEP / 2, at + STEP);
+  chat.scrollTop += nodes.get(path[at].id).getBoundingClientRect().top - top;
+  lastTop = chat.scrollTop;
+}
+
+// grow adds messages on one side and takes them away on the other. What is on screen stays where it is.
+function grow(up) {
+  const keep = nodes.get(path[up ? from : to - 1].id), before = keep.getBoundingClientRect().top;
+  chat.style.overflowAnchor = 'none'; // the browser must not correct the position a second time
+  if (up) {
+    const start = Math.max(0, from - STEP);
+    keep.before(...path.slice(start, from).map((m, i) => put(m, start + i)));
+    from = start;
+    if (!state.running) while (to - from > MAX) drop(--to);
+  } else {
+    const end = Math.min(path.length, to + STEP);
+    tail.before(...path.slice(to, end).map((m, i) => put(m, to + i)));
+    to = end;
+    while (to - from > MAX) drop(from++);
+  }
+  showTail();
+  chat.scrollTop += keep.getBoundingClientRect().top - before;
+  lastTop = chat.scrollTop;
+  requestAnimationFrame(() => { chat.style.overflowAnchor = ''; });
+}
+
+function onScroll() {
+  const top = chat.scrollTop, gap = chat.scrollHeight - top - chat.clientHeight, whole = to === path.length;
+  if (gap < 40 && whole) follow = true;
+  else if (top < lastTop - 1) follow = false;
+  lastTop = top;
+  if (top < 800 && from > 0) grow(true);
+  else if (gap < 800 && !whole) grow(false);
+  offer();
+}
+
+// offer shows the way back to the end once the reader has left it.
+const offer = () => $('jump').classList.toggle('on', !follow && (to < path.length || chat.scrollHeight - chat.scrollTop - chat.clientHeight > 200));
+
+function toLatest(fresh) {
+  follow = true;
+  if (fresh === true || to < path.length) draw(path.length - STEP, path.length);
+  stick();
+  if (from > 0 && chat.scrollTop < 800) grow(true); // short messages do not fill the window
+  offer();
+}
+
+// jumpTo shows one message, also when it is on another branch.
+const jumpTo = guard(async id => {
+  let m = byId.get(id);
+  if (!m) return;
+  if (!path.includes(m)) {
+    for (let next = m; next; next = state.sess.msgs.filter(x => x.parent === m.id).at(-1)) m = next;
+    await api(`/api/sessions/${sid()}/head`, { id: m.id });
+    state.sess.head = m.id;
+    path = pathTo(m.id);
+  }
+  follow = false;
+  const at = path.findIndex(x => x.id === id);
+  draw(at - STEP / 2, at + STEP);
+  const n = nodes.get(id), show = () => n.scrollIntoView({ block: 'center' });
+  show();
+  requestAnimationFrame(show); // the messages above have their real height now
+  n.classList.add('found');
+  setTimeout(() => n.classList.remove('found'), 2500);
 });
 
-function body(content, reasoning) {
-  const t = splitThink(content);
-  const think = [reasoning, t.think].filter(Boolean).join('\n');
-  const out = [];
-  if (think && $('think').checked) out.push(el('details', {}, el('summary', {}, 'Reasoning'), el('div', { class: 'md', innerHTML: md(think) })));
-  out.push(el('div', { class: 'md', innerHTML: md(t.text) })); // md() escapes everything
-  return out;
+function welcome() {
+  const ready = state.info.server?.model || state.tele.online;
+  const start = (label, run) => el('button', { type: 'button', onclick: run }, label);
+  return el('div', { class: 'empty' }, el('strong', {}, ready ? 'What are we working on?' : 'No model yet'),
+    el('p', {}, ready ? 'Type a message, drop a file, or press Ctrl+K.' : 'The app looks for llama-server by itself. Other servers can be added in the settings.'),
+    el('div', { class: 'row wrap' }, start('Explain this project', () => tell('input', 'Explain what this project does and how it is laid out.')),
+      start('Review my changes', () => tell('slash', 'code-review')), start('Compare two models', () => tell('slash', 'compare'))));
 }
+
+// ---- one message ----
 
 function media(a) {
   if (a.type === 'image' && /^image\/[\w.+-]+$/.test(a.mime)) return el('img', { src: `data:${a.mime};base64,${a.data}`, alt: a.name });
   if (a.type === 'audio' && /^audio\/[\w.+-]+$/.test(a.mime)) return el('audio', { controls: true, src: `data:${a.mime};base64,${a.data}` });
-  return el('details', {}, el('summary', {}, a.name), el('pre', {}, a.data));
+  return folded(a.name, () => el('pre', {}, a.data));
 }
 
+// folded builds its content when it is opened for the first time.
+const folded = (title, build, cls = '') => el('details', { ontoggle: e => { if (e.target.open && e.target.children.length < 2) e.target.append(build()); } }, el('summary', { class: cls }, title));
+
+const html = (cls, code) => el('div', { class: cls, innerHTML: code }); // only for what md() and codeBlock() return: they escape everything
 const act = (name, label, run) => el('button', { class: 'ic', type: 'button', title: label, 'aria-label': label, onclick: guard(run) }, icon(name));
 
-const after = async () => { await reloadSession(); await refreshSessions(); };
+// foldThink opens or closes reasoning. What moves because of it slides there.
+function foldThink(row, open) {
+  const [button, box] = row.children, next = row.nextElementSibling;
+  const tops = () => [row, next].map(n => n?.getBoundingClientRect().top || 0);
+  const [a, b] = tops();
+  button.setAttribute('aria-expanded', String(open));
+  box.hidden = !open;
+  if (open) row.fill?.();
+  if (follow) stick();
+  const [c, d] = tops(), near = v => Math.max(-160, Math.min(160, v));
+  if (a !== c) animate(log, [{ transform: `translateY(${near(a - c)}px)` }, { transform: 'none' }]);
+  if (next && b - d !== a - c) animate(next, [{ transform: `translateY(${near(b - d - a + c)}px)` }, { transform: 'none' }]);
+  if (open) animate(box, [{ opacity: 0 }, { opacity: 1 }]);
+}
+
+function thinkRow(label, open) {
+  const row = el('div', { class: 'think' }, el('button', { type: 'button', 'aria-expanded': String(open), onclick: () => foldThink(row, row.lastChild.hidden) }, label, icon('next')),
+    el('div', { hidden: !open }));
+  return row;
+}
+
+const thought = st => !st?.reason_ms ? 'Thoughts' : `Thought for ${duration(st.reason_ms)}` + (st.reason_n ? ` · ${count(st.reason_n)} tokens` : '');
+
+const thinking = (m, t) => pref('reasoning') === 'hide' ? '' : [m.reasoning, t.think].filter(Boolean).join('\n');
+
+function doneThinking(src, st) {
+  const row = thinkRow(el('span', {}, thought(st)), false);
+  row.fill = () => { row.lastChild.replaceChildren(html('md', md(src))); row.fill = null; };
+  if (pref('reasoning') === 'open') { row.fill(); row.lastChild.hidden = false; row.firstChild.setAttribute('aria-expanded', 'true'); }
+  return row;
+}
+
+function siblings(m) { return state.sess.msgs.filter(x => x.parent === m.parent && x.role === m.role && !x.auto); }
+
+const setHead = guard(async id => {
+  let m = byId.get(id);
+  for (let next = m; next; next = state.sess.msgs.filter(x => x.parent === m.id).at(-1)) m = next; // the newest end of that branch
+  await api(`/api/sessions/${sid()}/head`, { id: m.id });
+  state.sess.head = m.id;
+  follow = false;
+  renderChat();
+  tell('stats');
+});
+
+function branches(m) {
+  const all = siblings(m), i = all.indexOf(m), n = all.length;
+  return n > 1 && el('header', {}, act('prev', 'Previous version', () => setHead(all[(i + n - 1) % n].id)), el('span', {}, `${i + 1} of ${n}`),
+    act('next', 'Next version', () => setHead(all[(i + 1) % n].id)));
+}
+
+// The line between two models, so the thread shows who built on whose work.
+function handover(m, i) {
+  if (!m.model) return;
+  let j = i - 1;
+  while (j >= 0 && !path[j].model) j--;
+  return j >= 0 && path[j].model !== m.model && el('p', { class: 'turn' }, `${shortModel(path[j].model)} handed over to ${shortModel(m.model)}`);
+}
+
+function badges(m) {
+  const st = m.stats, out = [el('span', { title: m.model }, shortModel(m.model) || 'Assistant')];
+  if (m.effort) out.push(el('span', {}, TIERS[m.effort] + (m.mode === 'ultracode' ? ' · Ultracode' : '')));
+  if (!st?.gen_n) return out;
+  const t = tokens(st), by = st.source ? 'Measured here: this server reports no timings. ' : '';
+  out.push(el('span', { title: `${by}Peak ${rate(st.peak_tps)} tok/s${st.prompt_tps ? `, prompt ${rate(st.prompt_tps)} tok/s` : ''}` }, `${rate(st.gen_tps)} tok/s`),
+    el('span', { title: `Prompt ${t.prompt}${t.cache === null ? '' : `, ${t.cache}% of it from the cache`}. Written ${t.gen}.` }, `${count(t.total)} tokens`),
+    el('span', { title: 'Until the first token' }, `first after ${duration(st.ttft_ms)}`), el('span', { title: 'In total' }, duration(st.elapsed_ms)));
+  if (st.cost) out.push(el('span', {}, money(st.cost)));
+  if (st.finish === 'length') out.push(el('span', { class: 'warn', title: 'The reply reached the token limit. Continue, raise max_tokens, or pick a higher effort.' }, 'cut off at the token limit'));
+  return out;
+}
+
+function footer(m) {
+  const reply = m.role === 'assistant', whole = reply && !m.calls?.length && m.content;
+  const more = act('more', 'More', () => openPop(more, 'Message', [
+    menuItem('Copy as plain text', () => copy(plain(splitThink(m.content).text))),
+    menuItem('Pin to the chat’s memory…', () => pinDialog(getSelection().toString().trim() || plain(splitThink(m.content).text), m.id)),
+    reply && menuItem(voice ? 'Stop reading aloud' : 'Read aloud', () => speak(splitThink(m.content).text)),
+    reply && menuItem('Save this reply…', () => download(`reply-${m.id}.md`, m.content)),
+    menuItem('Export the chat…', () => exportDialog(sid())), el('hr'), menuItem('Delete…', () => deleteMsg(m))], 230));
+  more.setAttribute('aria-haspopup', 'menu');
+  return el('div', { class: 'foot' }, reply && el('div', { class: 'pills' }, badges(m)), el('div', { class: 'actions' },
+    act('copy', 'Copy', () => copy(m.content)),
+    !reply ? act('edit', 'Edit and send again', () => tell('edit', m)) : whole && act('edit', 'Edit', () => editReply(m)),
+    reply && act('regen', 'Answer again', () => post({ regenerate: true, parent: m.parent })),
+    whole && state.info.server?.caps?.continue !== false && act('cont', 'Continue', () => post({ continue: m.id, parent: m.parent })),
+    act('fork', 'Copy the chat up to here', () => fork(m)), more));
+}
+
+function msgNode(m, i) {
+  const node = el('div', { class: 'msg ' + (m.auto ? 'note' : m.role) }, handover(m, i));
+  node.dataset.id = m.id;
+  if (m.auto) node.append(el('span', { class: 'tag' }, 'Ultracode'), el('span', {}, m.content));
+  else if (m.role === 'tool') {
+    node.append(folded(`${m.name} · ${m.content.split('\n')[0].slice(0, 90)}`, () => m.diff ? html('md', codeBlock('diff', m.diff)) : el('pre', {}, m.content), m.content.startsWith('error:') ? 'err' : ''), ...(m.attachments || []).map(media));
+  } else if (m.role === 'summary') node.append(folded('Earlier messages, summarised', () => html('md', md(m.content))));
+  else if (m.role === 'user') node.append(...[branches(m), el('div', { class: 'body' }, html('md', md(m.content)), (m.attachments || []).map(media)), footer(m)].filter(Boolean));
+  else {
+    const t = splitThink(m.text_calls ? '' : m.content), think = thinking(m, t);
+    node.append(...[branches(m), el('div', { class: 'body' }, think && doneThinking(think, m.stats), html('md', md(t.text)), calls(m)), footer(m)].filter(Boolean));
+  }
+  return node;
+}
+
+const calls = m => (m.calls || []).map(c => el('div', { class: 'muted mono ell', title: c.function.arguments.slice(0, 2000) }, `→ ${c.function.name} ${gist(c.function.arguments).slice(0, 160)}`));
+
+// ---- message actions ----
 
 function editReply(m) {
-  const text = el('textarea', { rows: 12, value: m.content, 'aria-label': 'Reply text' });
-  modal(el('h3', {}, 'Edit reply'), text, el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: guard(async () => {
-    await api(`/api/sessions/${state.sess.id}/edit`, { id: m.id, content: text.value });
+  const box = el('textarea', { rows: 14, value: m.content, 'aria-label': 'Reply text' });
+  modal(el('h3', {}, 'Edit reply'), box, el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: guard(async () => {
+    await api(`/api/sessions/${sid()}/edit`, { id: m.id, content: box.value });
     $('modal').close();
-    await after();
-  }) }, 'Save as new branch')));
+    await reloadSession();
+  }) }, 'Save as a new version')));
 }
 
-function deleteMsg(m) {
-  modal(el('h3', {}, 'Delete this message?'), el('p', { class: 'muted' }, 'It and every reply below it leave the conversation. Files stay as they are.'),
-    el('div', { class: 'row end' }, el('button', { onclick: () => $('modal').close() }, 'Cancel'), el('button', { class: 'err', onclick: guard(async () => {
-      await api(`/api/sessions/${state.sess.id}/delete`, { id: m.id });
-      $('modal').close();
-      await after();
-    }) }, 'Delete')));
-}
-
-function share(m) {
-  const file = async (name, text) => { await download(name, new Blob([text])); $('modal').close(); };
-  const session = async format => file(`${state.sess.id}.${format}`, await (await raw(`/api/sessions/${state.sess.id}/export?format=${format}`)).text());
-  const row = (label, run) => el('button', { onclick: guard(run) }, label);
-  modal(el('h3', {}, 'Export and share'), el('div', { class: 'row wrap' },
-    row('Save reply', () => file(`reply-${m.id}.md`, m.content)), row('Save chat as Markdown', () => session('md')),
-    row('Save chat as JSON', () => session('json')), row('Read aloud', () => speak(splitThink(m.content).text))));
+async function deleteMsg(m) {
+  if (!await sure('Delete this message?', 'It and every reply below it leave the conversation. Files stay as they are.', 'Delete')) return;
+  await api(`/api/sessions/${sid()}/delete`, { id: m.id });
+  await reloadSession();
+  await refreshSessions();
 }
 
 async function fork(m) {
-  const s = await api(`/api/sessions/${state.sess.id}/fork`, { id: m.id });
+  const s = await api(`/api/sessions/${sid()}/fork`, { id: m.id });
   await refreshSessions();
   await openSession(s.id);
+  toast('This is a copy. The original chat is unchanged.');
 }
 
-function editPrompt(m) {
-  editing = m.parent;
-  attachments = [...(m.attachments || [])];
-  renderAttach();
-  loadInput(m.content);
-  $('branchnote').textContent = 'Editing: sends a new branch';
-}
-
-// The footer always has the same rows, with or without telemetry, so nothing shifts.
-function footer(m) {
-  const reply = m.role === 'assistant';
-  const plain = reply && !m.calls?.length && m.content;
-  const actions = el('div', { class: 'actions' },
-    act('copy', 'Copy', () => navigator.clipboard?.writeText(m.content)),
-    !reply ? act('edit', 'Edit and resend', () => editPrompt(m)) : plain && act('edit', 'Edit', () => editReply(m)),
-    reply && act('regen', 'Regenerate', () => post({ regenerate: true, parent: m.parent })),
-    plain && act('cont', 'Continue', () => post({ continue: m.id, parent: m.parent })),
-    act('fork', 'Fork from here', () => fork(m)),
-    reply && act('export', 'Export and share', () => share(m)),
-    act('trash', 'Delete', () => deleteMsg(m)));
-  if (!reply) return el('div', { class: 'foot' }, actions);
-  const pills = el('div', { class: 'pills' }, ...parseModel(m.model).map((t, i) => el('span', { class: 'pill', title: t }, !i && icon('chip'), t)));
-  const st = m.stats;
-  if (st?.gen_n) {
-    const t = tokens(st);
-    pills.append(el('span', { class: 'tok' }, el('button', { type: 'button' }, `${t.total} tokens`),
-      el('span', { role: 'tooltip' }, `prompt ${t.prompt} · gen ${t.gen} · cache ${t.cache}%`)),
-    el('span', { class: 'stat' }, duration(st.elapsed_ms)),
-    el('span', { class: 'stat', title: `prompt ${st.prompt_tps.toFixed(1)} tok/s · first token ${duration(st.ttft_ms)}` }, `${st.gen_tps.toFixed(2)} tok/s`));
+let voice = null;
+async function speak(content) {
+  const hush = () => { voice = null; speechSynthesis.cancel(); };
+  if (voice) { voice.pause?.(); return hush(); }
+  try {
+    const res = await raw('/llm/v1/audio/speech', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input: content.slice(0, 4000), voice: 'alloy' }) });
+    const url = URL.createObjectURL(await res.blob());
+    voice = new Audio(url);
+    voice.onended = () => { URL.revokeObjectURL(url); voice = null; };
+    await voice.play();
+  } catch { // the server has no speech model, so the system's voice reads
+    voice = new SpeechSynthesisUtterance(plain(content).slice(0, 4000));
+    voice.onend = () => { voice = null; };
+    speechSynthesis.speak(voice);
   }
-  return el('div', { class: 'foot' }, pills, actions);
 }
 
-function msgNode(m) {
-  if (m.role === 'tool') {
-    const bad = m.content.startsWith('error:');
-    return el('div', { class: 'msg tool' },
-      el('details', {}, el('summary', { class: bad ? 'err' : '' }, `${m.name} · ${m.content.split('\n')[0].slice(0, 90)}`),
-        el('pre', {}, m.diff || m.content)),
-      ...(m.attachments || []).map(media));
+// ---- the reply being written ----
+
+function startLive() {
+  const label = el('span', {}, 'Thinking'), row = thinkRow(label, true), answer = el('div', { class: 'md answer' }), thoughts = el('div', { class: 'md' });
+  row.hidden = true;
+  row.firstChild.prepend(el('i', { class: 'pulse' }));
+  row.lastChild.append(thoughts);
+  const n = 1 + state.sess.msgs.filter(x => x.parent === (path.at(-1)?.id || '') && x.role === 'assistant').length;
+  const head = n > 1 && el('header', {}, el('span', {}, `${n} of ${n}`));
+  const node = el('div', { class: 'msg assistant live new' }, head, el('div', { class: 'body' }, joined && el('p', { class: 'muted' }, 'The beginning of this reply shows up when it is finished.'), row, answer));
+  live = { node, head, row, label, answer, text: '', reasoning: '', frame: 0, at: 0, done: false, thoughts: new LiveText(thoughts), words: new LiveText(answer), shown: '' };
+  row.fill = () => paint(Infinity);
+}
+
+export function onDelta(d) {
+  if (!live) startLive();
+  live.text += d.text;
+  live.reasoning += d.reasoning;
+  live.frame ||= requestAnimationFrame(paint);
+}
+
+// paint writes what has arrived since the last time, at most 30 times a second.
+function paint(now) {
+  const l = live;
+  if (!l) return;
+  if (now - l.at < 32) { l.frame = requestAnimationFrame(paint); return; }
+  [l.frame, l.at] = [0, now === Infinity ? l.at : now];
+  const t = splitThink(l.text), think = thinking(l, t), box = l.row.lastChild;
+  if (think) l.row.hidden = false;
+  if (t.text && !l.done) { // the answer begins, so its reasoning steps back
+    l.done = true;
+    l.row.querySelector('.pulse')?.remove();
+    if (think && !box.hidden && pref('reasoning') !== 'open') foldThink(l.row, false);
   }
-  if (m.role === 'summary') return el('div', { class: 'msg summary' }, el('details', {}, el('summary', {}, 'Compacted history'), el('div', { class: 'md', innerHTML: md(m.content) })));
-  const sib = siblings(m);
-  const i = sib.indexOf(m);
-  const head = sib.length > 1 && el('header', {},
-    act('prev', 'Previous branch', () => setHead(sib[(i + sib.length - 1) % sib.length].id)),
-    el('span', {}, `${i + 1}/${sib.length}`),
-    act('next', 'Next branch', () => setHead(sib[(i + 1) % sib.length].id)));
-  const calls = (m.calls || []).map(c => el('div', { class: 'muted mono ell' }, `→ ${c.function.name} ${c.function.arguments.slice(0, 160)}`));
-  const content = m.role === 'user' ? [el('div', { class: 'md', innerHTML: md(m.content) })] : body(m.text_calls ? '' : m.content, m.reasoning);
-  return el('div', { class: 'msg ' + m.role }, head, el('div', { class: 'body' }, ...content, ...(m.attachments || []).map(media), ...calls), footer(m));
+  if (think && !box.hidden) {
+    const low = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    l.thoughts.set(think);
+    if (low) box.scrollTop = box.scrollHeight;
+  }
+  l.words.set(l.shown = t.text);
+  if (!l.node.isConnected) showTail();
+  if (follow) stick(); else offer();
+}
+
+export function onStream(l) {
+  if (!live || !l.reason_ms) return;
+  const said = (l.thinking ? 'Thinking ' : 'Thought for ') + `${Math.round(l.reason_ms / 1000)}s` + (l.reason_n ? ` · ${count(l.reason_n)} tokens` : '');
+  text(live.label, said);
+  if (l.thinking && pref('reasoning') === 'hide') phase(said);
+}
+
+// finish turns the live reply into a message. The nodes stay, so nothing flashes or jumps.
+function finish(l, m, i) {
+  cancelAnimationFrame(l.frame);
+  const t = splitThink(m.text_calls ? '' : m.content), think = thinking(m, t), body = l.row.parentElement;
+  if (think) l.row.replaceWith(doneThinking(think, m.stats)); else l.row.remove();
+  if (t.text.startsWith(l.shown)) l.words.set(t.text); else l.answer.innerHTML = md(t.text);
+  if (joined) body.firstChild.remove();
+  l.answer.classList.remove('answer');
+  l.node.className = 'msg assistant';
+  l.node.dataset.id = m.id;
+  body.append(...calls(m));
+  l.head?.remove?.();
+  l.node.prepend(...[handover(m, i), branches(m)].filter(Boolean));
+  l.node.append(footer(m));
+  return l.node;
 }
 
 export function onMsg(m) {
-  if (!state.sess || state.sess.msgs.some(x => x.id === m.id)) return;
-  const stickNow = atBottom();
+  if (byId.has(m.id)) return;
+  const last = path.at(-1)?.id || '', whole = to === path.length;
+  answered = true;
   state.sess.msgs.push(m);
   state.sess.head = m.id;
-  const node = msgNode(m);
-  if (m.role === 'assistant' && live) { live.node.replaceWith(node); live = null; }
-  else chat().append(node);
-  if (stickNow) stick();
-}
-
-export function onDelta({ text, reasoning }) {
-  if (!live) {
-    const think = el('details', { hidden: true }, el('summary', {}, 'Reasoning'), streamBox());
-    const answer = streamBox();
-    const node = el('div', { class: 'msg assistant live' }, el('div', { class: 'body' }, think, answer));
-    chat().append(node);
-    live = { node, think, answer, text: '', reasoning: '', frame: 0 };
+  byId.set(m.id, m);
+  if (m.parent !== last) { // written on another branch, by another window
+    joined = false;
+    renderChat();
+    return tell('stats');
   }
-  live.text += text;
-  live.reasoning += reasoning;
-  live.frame ||= requestAnimationFrame(paint); // at most one DOM commit per frame
+  if (!path.length) log.replaceChildren(tail);
+  path.push(m);
+  const mine = m.role === 'assistant' && live;
+  if (whole) {
+    const n = mine ? finish(live, m, to) : msgNode(m, to);
+    if (!mine) n.classList.add('new');
+    nodes.set(m.id, n);
+    tail.before(n);
+    to++;
+    if (follow) while (to - from > MAX) drop(from++);
+  }
+  if (m.role === 'assistant') [live, joined] = [null, false];
+  phase(m.role === 'tool' ? 'Reading the result…' : 'Waiting for the first token…');
+  showTail(); // the size observer keeps the view at the end
+  tell('stats');
 }
 
-const streamBox = () => el('div', { class: 'md' }, el('div', { class: 'md' }), el('div', { class: 'md' }));
+// ---- the end of the thread ----
 
-// Finished blocks are parsed once; only the unfinished tail is parsed again.
-function renderStream(box, src) {
-  const [done, tail] = box.children;
-  if (!src.startsWith(box.src || '')) { done.replaceChildren(); box.src = ''; }
-  const from = box.src?.length || 0;
-  const cut = from + stableCut(src.slice(from));
-  if (cut > from) done.insertAdjacentHTML('beforeend', md(src.slice(from, cut))); // md() escapes everything
-  box.src = src.slice(0, cut);
-  tail.innerHTML = md(src.slice(cut));
+function phase(what) { text(waiting.lastChild, what); }
+
+export const onPhase = d => phase(d.text);
+export const onProgress = p => { if (p.total) phase(`Reading the prompt… ${Math.round(100 * p.processed / p.total)}%`); };
+export const onTool = t => phase(`Running ${t.name}…`);
+
+export const isDone = status => /^(done|completed?|finished|cancell?ed|skipped|x)$/i.test(status || '');
+export const todoRow = t => el('li', { class: isDone(t.status) ? 'done' : t.status }, el('span', { class: 'box' }), el('span', { class: 'text' }, t.text));
+
+export function renderPlan() {
+  const todos = state.sess?.todos || [], done = todos.filter(t => isDone(t.status)).length;
+  plan.replaceChildren(el('div', { class: 'row' }, el('strong', { class: 'grow' }, 'Plan'), el('span', { class: 'muted' }, `${done} of ${todos.length} done`)),
+    el('ul', { class: 'list todos' }, todos.map(todoRow)));
+  $('todos').replaceChildren(...todos.length ? todos.map(todoRow) : [el('li', { class: 'muted' }, 'No plan yet. Ultracode and plan mode write one.')]);
+  showTail();
 }
 
-function paint() {
-  if (!live) return;
-  live.frame = 0;
-  const stickNow = atBottom();
-  const t = splitThink(live.text);
-  const think = [live.reasoning, t.think].filter(Boolean).join('\n');
-  live.think.hidden = !think || !$('think').checked;
-  if (!live.think.hidden) renderStream(live.think.lastElementChild, think);
-  renderStream(live.answer, t.text);
-  if (stickNow) stick();
+function trouble() {
+  const last = path.at(-1);
+  return el('div', { class: 'card', role: failure ? 'alert' : 'note' }, el('strong', {}, failure ? 'The reply stopped' : 'No reply yet'),
+    el('p', { class: 'muted' }, failure ? failure[0].toUpperCase() + failure.slice(1) : 'The last message was not answered.'),
+    el('div', { class: 'row wrap' }, last?.role === 'user' && el('button', { onclick: guard(() => post({ regenerate: true, parent: last.id })) }, 'Try again'),
+      failure && el('button', { onclick: () => openDock('wire') }, 'Show the request')));
 }
 
-function setRunning(on) {
-  state.running = on;
-  $('stop').hidden = !on;
-  $('send').disabled = on;
+function showTail() {
+  let want = [];
+  if (to === path.length) {
+    if (state.running || asking) want = [state.sess?.todos?.length && (choice().ultra || state.sess.mode === 'plan') && plan, live && (live.shown || !live.row.hidden) ? live.node : waiting].filter(Boolean);
+    else if (failure || path.at(-1)?.role === 'user') want = [tail.querySelector('.card') || trouble()];
+  }
+  if (want.length !== tail.children.length || want.some((n, i) => n !== tail.children[i])) tail.replaceChildren(...want);
 }
 
-export function onStatus({ running, error }) {
-  setRunning(running);
-  if (error) toast(error, true);
-  if (running) $('lanes').replaceChildren();
+export function setRunning(is) {
+  state.running = is;
+  $('stop').hidden = !is;
+  $('send').hidden = is;
+  chat.ariaBusy = String(is); // a screen reader waits for the whole reply
+  tell('status', is);
+  showTail();
 }
 
-export const stopRun = guard(() => api(`/api/sessions/${state.sess.id}/cancel`, {}));
+export async function onStatus({ running, error }) {
+  if (running) {
+    [answered, failure, joined] = [false, '', false];
+    $('lanes').replaceChildren();
+    phase('Waiting for the first token…');
+    return setRunning(true);
+  }
+  failure = error || '';
+  setRunning(false);
+  if (error || !answered || live) await reloadSession();
+}
+
+export const stopRun = guard(() => api(`/api/sessions/${sid()}/cancel`, {}));
+
+// post starts a run. extra says what is asked: a new message, another answer, or more of the last one.
+export async function post(extra) {
+  const id = await ensureSession();
+  [asking, failure] = [true, ''];
+  phase('Waiting for the first token…');
+  if ('parent' in extra) { state.sess.head = extra.parent; renderChat(); } else showTail(); // before the first token arrives
+  toLatest();
+  try {
+    await api(`/api/sessions/${id}/send`, { agent: !pref('chat'), params: samplingParams(), system: pref('system', ''), ...extra });
+  } catch (e) {
+    asking = false;
+    if ('parent' in extra) await reloadSession(); else showTail();
+    throw e;
+  }
+  asking = false;
+}
+
+// ---- approvals, questions, subagents ----
 
 export function addPrompt(p) {
   if (document.getElementById('p-' + p.id)) return;
-  const card = el('div', { class: 'card', id: 'p-' + p.id });
+  const card = el('div', { class: 'card', id: 'p-' + p.id, role: 'alert' });
   if (p.kind === 'approval') {
     const answer = (allow, always) => guard(() => api('/api/approve', { id: p.id, allow, always }));
-    card.append(el('strong', {}, `Allow ${p.tool}?`), el('pre', {}, p.diff || p.args),
-      el('div', { class: 'row' }, el('button', { class: 'primary', onclick: answer(true, false) }, 'Allow once'),
-        el('button', { onclick: answer(true, true) }, `Always for this session`), el('button', { onclick: answer(false, false) }, 'Deny')));
+    card.append(el('strong', {}, `Allow ${p.tool}?`), p.diff ? html('md', codeBlock('diff', p.diff)) : el('pre', {}, p.args),
+      el('div', { class: 'row wrap' }, el('button', { class: 'primary', onclick: answer(true, false) }, 'Allow once'),
+        el('button', { onclick: answer(true, true) }, 'Always in this chat'), el('button', { onclick: answer(false, false) }, 'Deny')));
   } else {
     const input = el('input', { class: 'grow', 'aria-label': 'Answer' });
-    const answer = text => guard(() => api('/api/answer', { id: p.id, text }))();
-    card.append(el('strong', {}, p.question || 'The agent has a question'),
-      el('div', { class: 'row' }, ...(p.options || []).map(o => el('button', { onclick: () => answer(String(o)) }, String(o)))),
+    const answer = value => guard(() => api('/api/answer', { id: p.id, text: value }))();
+    card.append(el('strong', {}, p.question || 'The model has a question'),
+      el('div', { class: 'row wrap' }, (p.options || []).map(o => el('button', { onclick: () => answer(String(o)) }, String(o)))),
       el('form', { class: 'row', onsubmit: e => { e.preventDefault(); answer(input.value); } }, input, el('button', {}, 'Answer')));
   }
   $('prompts').append(card);
+  phase('Waiting for your answer…');
 }
 
 export function resolvePrompt(id) { document.getElementById('p-' + id)?.remove(); }
 
-export function onAgent({ id, name, state: st, text }) {
+export function onAgent({ id, name, state: st, text: said }) {
   let lane = document.getElementById('a-' + id);
   if (!lane) {
-    lane = el('div', { class: 'lane', id: 'a-' + id }, el('div', { class: 'row' }, el('strong', { class: 'grow ell' }, name || 'subagent'), el('span', { class: 'muted' })), el('p'));
+    lane = el('div', { class: 'lane', id: 'a-' + id }, el('div', { class: 'row' }, el('strong', { class: 'grow ell' }, name || 'Subagent'), el('span', { class: 'muted' })), el('p'));
     $('lanes').append(lane);
   }
-  const badge = lane.firstChild.lastChild;
-  const p = lane.lastChild;
-  if (st === 'delta') p.textContent = (p.textContent + text).slice(-220);
+  const badge = lane.firstChild.lastChild, p = lane.lastChild;
+  if (st === 'delta') p.textContent = (p.textContent + said).slice(-220);
   else {
     badge.textContent = st;
     badge.className = st === 'done' ? 'ok' : st === 'error' ? 'err' : 'warn';
-    if (st !== 'start') p.textContent = text.slice(0, 220);
+    if (st !== 'start') p.textContent = said.slice(0, 220);
   }
 }
 
-export function loadInput(text) {
-  $('input').value = text;
-  $('input').focus();
-  autosize();
-  suggest();
-}
-
-function autosize() {
-  const i = $('input');
-  i.style.height = 'auto';
-  i.style.height = Math.min(i.scrollHeight + 2, innerHeight * 0.4) + 'px';
-  if (!$('preview').hidden) $('preview').innerHTML = md(i.value);
-}
-
-let pick = 0;
-function suggest() {
-  const m = $('input').value.match(/^\/([\w-]*)$/);
-  const found = m ? slashList().filter(c => c.name.startsWith(m[1])) : [];
-  $('menu').hidden = !found.length;
-  pick = Math.min(pick, Math.max(0, found.length - 1));
-  $('menu').replaceChildren(...found.map((c, i) => el('button', { type: 'button', class: i === pick ? 'on' : '', onclick: () => choose(c.name) },
-    el('span', { class: 'mono' }, '/' + c.name), el('span', { class: 'muted' }, c.help))));
-}
-
-function choose(name) {
-  $('menu').hidden = true;
-  loadInput('');
-  runSlash(name, '');
-}
-
-async function post(extra) {
-  const id = await ensureSession();
-  const replacing = extra.regenerate || extra.continue;
-  if (replacing) { state.sess.head = extra.parent; renderChat(); } // before the first token arrives
-  try {
-    await api(`/api/sessions/${id}/send`, { agent: $('agent').checked, params: engineParams(), system: systemPrompt(), ...extra });
-  } catch (e) {
-    if (replacing) await reloadSession();
-    throw e;
-  }
-}
-
-export const send = guard(async (content, extra = {}) => {
-  await post({ content, ...extra });
-});
-
-const submit = guard(async () => {
-  if (state.running) return;
-  const text = $('input').value.trim();
-  if (!text && !attachments.length) return;
-  const slash = text.match(/^\/([\w-]+)\s*([\s\S]*)$/);
-  if (slash && slashList().some(c => c.name === slash[1])) {
-    loadInput('');
-    return runSlash(slash[1], slash[2]);
-  }
-  const extra = { content: text, attachments };
-  if (editing !== null) { extra.parent = editing; state.sess.head = editing; renderChat(); }
-  await post(extra);
-  history = [...history.filter(h => h !== text), text].slice(-100);
-  hpos = history.length;
-  localStorage.setItem('history', JSON.stringify(history));
-  attachments = [];
-  editing = null;
-  $('branchnote').textContent = '';
-  renderAttach();
-  loadInput('');
-  stick();
-});
-
-function renderAttach() {
-  $('attach').replaceChildren(...attachments.map((a, i) => el('button', { type: 'button', title: 'Remove', onclick: () => { attachments.splice(i, 1); renderAttach(); } }, `${a.name} ×`)));
-}
-
-const toBase64 = file => new Promise((ok, no) => {
-  const r = new FileReader();
-  r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1));
-  r.onerror = () => no(r.error);
-  r.readAsDataURL(file);
-});
-
-const addFiles = guard(async files => {
-  for (const f of files) {
-    if (f.size > 8 << 20) { toast(f.name + ' is over 8 MB'); continue; }
-    const kind = f.type.startsWith('image/') ? 'image' : f.type.startsWith('audio/') ? 'audio' : 'text';
-    if (kind === 'image' && state.info.server && !state.info.server.vision) toast('The loaded model reports no vision support');
-    if (kind === 'audio' && state.info.server && !state.info.server.audio) toast('The loaded model reports no audio support');
-    attachments.push({ type: kind, name: f.name, mime: f.type, data: kind === 'text' ? await f.text() : await toBase64(f) });
-  }
-  renderAttach();
-});
-
-let audio = null;
-async function speak(text) {
-  if (audio) { audio.pause(); audio = null; speechSynthesis.cancel(); return; }
-  try {
-    const res = await raw('/llm/v1/audio/speech', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input: text.slice(0, 4000), voice: 'alloy' }) });
-    const url = URL.createObjectURL(await res.blob());
-    audio = new Audio(url);
-    audio.onended = () => { URL.revokeObjectURL(url); audio = null; };
-    await audio.play();
-  } catch {
-    audio = null; // server has no TTS model: use the browser voice
-    speechSynthesis.cancel();
-    speechSynthesis.speak(new SpeechSynthesisUtterance(text.slice(0, 4000)));
-  }
-}
+// ---- setup ----
 
 export function initChat() {
-  $('composer').onsubmit = e => { e.preventDefault(); submit(); };
-  $('stop').onclick = stopRun;
-  $('think').onchange = renderChat;
-  $('input').oninput = () => { autosize(); suggest(); };
-  $('input').onkeydown = e => {
-    const menu = !$('menu').hidden;
-    const i = $('input');
-    if (menu && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-      e.preventDefault();
-      const n = $('menu').children.length;
-      pick = (pick + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
-      suggest();
-      $('menu').children[pick]?.scrollIntoView({ block: 'nearest' });
-    } else if (menu && (e.key === 'Tab' || e.key === 'Enter')) {
-      e.preventDefault();
-      choose($('menu').children[pick].firstChild.textContent.slice(1));
-    } else if (menu && e.key === 'Escape') {
-      e.stopPropagation();
-      $('menu').hidden = true;
-    } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer:coarse)').matches) {
-      e.preventDefault();
-      submit();
-    } else if (e.key === 'ArrowUp' && i.selectionStart === 0 && hpos > 0) {
-      e.preventDefault();
-      loadInput(history[--hpos]);
-      i.setSelectionRange(0, 0);
-    } else if (e.key === 'ArrowDown' && i.selectionStart === i.value.length && hpos < history.length) {
-      e.preventDefault();
-      loadInput(history[++hpos] || '');
-    }
-  };
-  $('tg-preview').onclick = () => { $('preview').hidden = !$('preview').hidden; autosize(); };
-  $('file').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
-  addEventListener('dragover', e => e.preventDefault());
-  addEventListener('drop', e => { e.preventDefault(); addFiles([...e.dataTransfer.files]); });
-  $('input').onpaste = e => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles([...e.clipboardData.files]); } };
+  chat.addEventListener('scroll', onScroll, { passive: true });
+  // the wheel is heard before the view moves, so a reader who scrolls up is not pulled back by the next token
+  chat.addEventListener('wheel', e => {
+    if (e.deltaY < 0 && chat.scrollHeight > chat.clientHeight + 40 && !e.target.closest('.think>div,details>pre')) follow = false;
+  }, { passive: true });
+  const sizes = new ResizeObserver(() => { if (follow) stick(); }); // after a new message, and when messages get their real height on screen
+  sizes.observe(chat);
+  sizes.observe(log);
+  $('jump').onclick = toLatest;
   document.addEventListener('click', e => {
-    if (e.target.matches('[data-copy]')) navigator.clipboard?.writeText(e.target.nextElementSibling.textContent);
+    const b = e.target.closest?.('[data-copy],[data-code]');
+    if (!b) return;
+    const code = b.closest('.code');
+    if ('copy' in b.dataset) guard(copy)(code.querySelector('code').textContent);
+    else b.setAttribute('aria-pressed', String(code.classList.toggle(b.dataset.code)));
   });
+  let last = null;
+  on('session', () => {
+    if (last !== sid()) { // another chat opens at its end
+      [last, follow, failure] = [sid(), true, ''];
+      $('prompts').replaceChildren();
+      $('lanes').replaceChildren();
+    }
+    joined = state.running;
+    renderChat();
+    renderPlan();
+    setRunning(state.running);
+    for (const p of state.sess?.pending || []) addPrompt(p);
+  });
+  on('jump', jumpTo);
+  on('prefs', key => { if (['reasoning', 'nums', 'wrap'].includes(key) && !live) renderChat(); });
+  on('server', () => { if (!path.length) draw(0, 0); });
 }

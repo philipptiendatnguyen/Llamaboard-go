@@ -1,9 +1,13 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -46,14 +50,7 @@ func startTied(cmd *exec.Cmd) (func(), error) {
 
 // hardware reports installed RAM and physical cores.
 func hardware() (hw Hardware) {
-	var mem struct {
-		Length, Load                                                uint32
-		Total, Avail, PageTotal, PageAvail, VirtTotal, VirtAvail, x uint64
-	}
-	mem.Length = uint32(unsafe.Sizeof(mem))
-	if r, _, _ := kernel32.NewProc("GlobalMemoryStatusEx").Call(uintptr(unsafe.Pointer(&mem))); r != 0 {
-		hw.RAM = mem.Total
-	}
+	hw.RAM, _ = memory()
 	proc := kernel32.NewProc("GetLogicalProcessorInformationEx")
 	var size uint32
 	proc.Call(0 /* RelationProcessorCore */, 0, uintptr(unsafe.Pointer(&size)))
@@ -111,6 +108,52 @@ func webviewMissing() string {
 		}
 	}
 	return "Llamaboard-go needs the Microsoft Edge WebView2 Runtime.\n\nInstall it from\nhttps://developer.microsoft.com/microsoft-edge/webview2/\nand start the app again."
+}
+
+// webviewDir is where the window keeps its browser data. By default that is a folder named after the program
+// file, so every download with a new version in its name would start with empty settings.
+func webviewDir(home string) string {
+	dir := filepath.Join(home, "webview")
+	if os.Getenv("ETUDE_HOME") != "" {
+		return dir
+	}
+	if base := os.Getenv("LOCALAPPDATA"); base != "" {
+		dir = filepath.Join(base, "Llamaboard-go", "WebView2")
+	}
+	const storage = `EBWebView\Default\Local Storage`
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		return dir
+	}
+	// First start of a version with a fixed folder: bring along what the last one before it had stored.
+	olds, _ := filepath.Glob(filepath.Join(os.Getenv("APPDATA"), "llamaboard*.exe", storage))
+	newest, at := "", time.Time{}
+	for _, o := range olds {
+		if st, err := os.Stat(o); err == nil && st.ModTime().After(at) {
+			newest, at = o, st.ModTime()
+		}
+	}
+	if newest != "" {
+		if err := os.CopyFS(filepath.Join(dir, storage), os.DirFS(newest)); err != nil {
+			logger.Warn("settings of the last version not copied", "error", err)
+		}
+	}
+	return dir
+}
+
+// paintFrame gives the title bar the colours of the page.
+func paintFrame(window unsafe.Pointer, dark bool, back, ink [3]uint8) {
+	set := func(attribute uint32, v uint32) {
+		windows.DwmSetWindowAttribute(windows.HWND(window), attribute, unsafe.Pointer(&v), 4) // Windows 10 only knows the first one
+	}
+	rgb := func(c [3]uint8) uint32 { return uint32(c[0]) | uint32(c[1])<<8 | uint32(c[2])<<16 }
+	on := uint32(0)
+	if dark {
+		on = 1
+	}
+	set(windows.DWMWA_USE_IMMERSIVE_DARK_MODE, on)
+	set(windows.DWMWA_CAPTION_COLOR, rgb(back))
+	set(windows.DWMWA_BORDER_COLOR, rgb(back))
+	set(windows.DWMWA_TEXT_COLOR, rgb(ink))
 }
 
 func fatalDialog(msg string) {

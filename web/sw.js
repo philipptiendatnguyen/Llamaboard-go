@@ -1,6 +1,7 @@
 // Caches the static shell only. API and model traffic is never intercepted or stored.
-const CACHE = 'llamaboard-1.0.3';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'chat.js', 'ide.js', 'panels.js', 'desktop.js', 'md.js', 'icons.js', 'stats.js', 'manifest.json', 'icon.svg'];
+const CACHE = 'llamaboard-1.1.0';
+const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'card.js', 'chat.js', 'code.js', 'commands.js', 'composer.js', 'core.js', 'desktop.js', 'engine.js', 'icons.js', 'ide.js', 'inspect.js', 'lab.js',
+  'layout.js', 'md.js', 'memory.js', 'monitor.js', 'picker.js', 'prefs.js', 'sessions.js', 'settings.js', 'stats.js', 'stream.js', 'theme.js', 'manifest.json', 'icon.svg'];
 
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => clients.claim())));

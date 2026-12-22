@@ -16,7 +16,8 @@ jobs:
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod }
       - run: go vet ./...
-      - run: go test -count=1 ./...
+      - run: go test -race -count=1 ./...
+      - run: node --test test/ui.test.mjs
       - name: Icon
         shell: bash
         run: |
@@ -38,7 +39,8 @@ jobs:
       - name: GTK and WebKit
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
       - run: go vet ./...
-      - run: go test -count=1 ./...
+      - run: go test -race -count=1 ./...
+      - run: node --test test/ui.test.mjs
       - name: Build
         run: go build -tags production -trimpath -ldflags="-s -w" -o "out/Llamaboard-go-$GITHUB_REF_NAME-linux-amd64" .
       - uses: actions/upload-artifact@v7
@@ -54,7 +56,8 @@ jobs:
       - uses: actions/setup-go@v7
         with: { go-version-file: go.mod }
       - run: go vet ./...
-      - run: go test -count=1 ./...
+      - run: go test -race -count=1 ./...
+      - run: node --test test/ui.test.mjs
       - name: Universal app bundle
         run: |
           for arch in arm64 amd64; do
@@ -85,10 +88,44 @@ jobs:
         run: |
           (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           cat > notes.md <<'NOTES'
-          Native desktop app that finds your llama.cpp server and models on launch.
+          Native desktop app that finds your llama.cpp server and models on launch. It also talks to Ollama and to any OpenAI-compatible server.
 
-          New in 1.0.3:
-          - Windows: file version and product details now read correctly in PowerShell and other .NET tools.
+          New in 1.1.0:
+
+          **One chat across models**
+          - Switch the model in the middle of a chat and carry on. The chat stays complete, and the next model gets the recent turns, the older ones shortened to fit, pinned facts and decisions, the plan, the files that were touched, what still fails, and a note which model wrote before.
+          - The bar above the message box (`off`, `lite`, `full`, `ultra`) sets how much history goes out word for word, and shows the tokens it saves. The Memory panel shows exactly what a model gets.
+          - Every reply keeps its model, effort, speed and token counts. Project notes can be searched, edited, reset, and pinned into every chat.
+
+          **Model, effort, Ultracode**
+          - Model picker with search, quantisation, size, context and state. It loads and unloads models where the server can.
+          - Effort from Low to Max sets the reasoning, the room for the answer and the tool steps, as far as the model supports it. Hover over a tier to read what is really sent.
+          - Ultracode plans a big task, works through the plan, checks the result and reports. Esc stops it.
+
+          **Servers**
+          - Several servers next to each other: llama.cpp, Ollama and OpenAI-compatible, with state, ping and optional prices. Keys can stay in environment variables.
+          - Reconnects on its own, waits for a model that is loading, and gives up on a silent server after a limit you set.
+
+          **Numbers**
+          - Live speed (smoothed and peak), time to first token, context use with warnings at 80 % and 95 %, prompt cache hits, time and cost. What a server does not report stays empty, and estimates carry a `~`.
+          - Monitor panel: charts of the last 60 seconds, CPU, memory, GPU, and totals per model with CSV and JSON export.
+          - Compare 2 to 4 models or presets on one prompt, and measure a model with a small benchmark.
+          - Requests panel: what was sent, the raw stream, headers, and a copy as `curl`, all without keys.
+
+          **Chat**
+          - Search through all chats, pins, tags, folders and archive. Versions of a reply, branches, edit and rerun, continue.
+          - Reasoning folds away once the answer starts, with its time and tokens. Code has its language, colours, a copy button, line numbers and wrapping.
+          - Files by drag and drop with a token count and a size guard. Pictures only when the model can read them.
+          - Sampling presets, a prompt library with `{{date}}` and `{{model}}`, and a token count before you send.
+          - Export as Markdown, text or JSON, with or without numbers. Backup and restore of the settings.
+
+          **Interface**
+          - Dark, light and system theme, accent colour, high contrast, two densities, reduced motion.
+          - `Ctrl K` finds chats, models, presets and settings. `?` lists all keys.
+          - Optional daily look for new versions, and a diagnostics file without chats, keys or addresses.
+          - Smooth at more than 200 tokens per second, and below 50 MB for the app itself on Windows. The web view of the system comes on top.
+
+          Chats and settings of 1.0.x open unchanged.
 
           - **Windows** (amd64): run the `.exe`. Needs the WebView2 Runtime. The file is unsigned.
           - **Linux** (amd64): `chmod +x`, then run. Needs GTK 4 and WebKitGTK 6.0.

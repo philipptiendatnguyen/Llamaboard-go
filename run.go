@@ -1,0 +1,864 @@
+// One answer in the making: settles server and model, builds the request, streams the reply and runs the tools.
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// run is one turn of a session with the model, server and effort behind it.
+type run struct {
+	rt        *Runtime
+	sid, turn string
+	in        SendReq
+	agent     bool
+	choice    Choice
+	prompt    string // the session's own system prompt, else the general one
+	up        *Upstream
+	info      ServerInfo
+	model     string
+	effort    Effort
+	ultra     *ultra
+}
+
+func (rt *Runtime) newRun(s *Session, in SendReq) *run {
+	r := &run{rt: rt, sid: s.ID, in: in, agent: in.Agent || s.Ultra, choice: s.Choice, prompt: cmp.Or(s.System, in.System)}
+	if m, _ := in.Params["model"].(string); r.choice.Model == "" {
+		r.choice.Model = m
+	}
+	if s.Ultra {
+		r.ultra = &ultra{readOnly: s.Mode == "plan"}
+	}
+	return r
+}
+
+// prepare settles which server and model answer, loading the model where the server allows it.
+func (r *run) prepare(ctx context.Context) (err error) {
+	if r.up, err = r.rt.srv.eps.get(r.choice.Endpoint); err != nil {
+		return err
+	}
+	if r.info, err = r.up.ready(ctx, r.choice.Model, r.phase); err != nil {
+		return err
+	}
+	r.model, r.effort = r.info.Model, planEffort(r.choice.Effort, r.info)
+	return nil
+}
+
+// phase tells the page what a run is waiting for.
+func (r *run) phase(text string) {
+	r.rt.srv.bus.Emit(r.sid, "phase", map[string]string{"text": text})
+}
+
+// stamp records on a message who was asked and how.
+func (r *run) stamp(m *Msg) {
+	m.Model, m.Endpoint = cmp.Or(r.model, r.choice.Model), r.choice.Endpoint
+	if r.up != nil {
+		m.Endpoint = r.up.ep.ID
+	}
+	m.Effort, m.Mode = cmp.Or(r.effort.Tier, r.choice.Effort, defaultEffort), "chat"
+	switch {
+	case r.ultra != nil:
+		m.Mode = "ultracode"
+	case r.agent:
+		m.Mode = "agent"
+	}
+}
+
+func (r *run) system(s *Session, tools []ToolDef, nctx int) string {
+	var b strings.Builder
+	fill := strings.NewReplacer("{{date}}", time.Now().Format("2006-01-02"), "{{model}}", shortModel(r.model))
+	for _, part := range []string{fill.Replace(r.prompt), r.effort.Directive} {
+		if part != "" {
+			b.WriteString(part + "\n\n")
+		}
+	}
+	if len(tools) == 0 {
+		return strings.TrimSpace(b.String())
+	}
+	if r.ultra != nil {
+		b.WriteString(ultraDirective + "\n\n")
+	}
+	fmt.Fprintf(&b, "You are a coding agent in %s. Permission mode: %s. Use tools to inspect files before changing them. Paths are relative to the project.\n", s.Root, s.Mode)
+	b.WriteString("If you cannot emit native tool calls, reply with only: <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>\n")
+	if mem := r.rt.Memory(s.Root); mem != "" {
+		b.WriteString("\n" + clip(mem, max(1000, nctx/2)) + "\n") // about 1/8 of the context
+	}
+	if skills := loadSkills(r.rt.srv.home, s.Root); len(skills) > 0 {
+		b.WriteString("\nSkills:\n")
+		for _, k := range skills {
+			fmt.Fprintf(&b, "- %s: %s\n", k.Name, clip(k.Description, 100))
+		}
+	}
+	return b.String()
+}
+
+// assemble builds the next request. share drops below 1 after a server found the last one too long.
+func (r *run) assemble(s *Session, path []*Msg, tools []ToolDef, share float64) (assembled, error) {
+	nctx := int(float64(r.info.budget()) * share)
+	count := r.up.counter(r.model)
+	schema := count.of(schemas(tools))
+	notes := r.rt.srv.store().pinnedNotes()
+	if len(tools) > 0 {
+		notes = nil // agents read the whole project memory
+	}
+	reserve := r.effort.Reserve
+	if v, ok := r.in.Params["max_tokens"].(float64); ok && v >= 1 {
+		reserve = min(int(v), nctx/2)
+	}
+	lacks := func(b *bool) bool { return b != nil && !*b }
+	return assemble(assembleIn{sess: s, path: path, depth: depthOr(r.choice.Memory), system: r.system(s, tools, nctx),
+		model: r.model, notes: notes, budget: nctx - reserve - schema, hard: nctx - schema - 64, count: count,
+		lacks: senses{sight: lacks(r.info.Vision), hearing: lacks(r.info.Audio)}})
+}
+
+func (r *run) request(a assembled, tools []ToolDef) request {
+	return request{up: r.up, info: r.info, model: r.model, effort: r.effort, sid: r.sid, msgs: a.Msgs, tools: tools, params: r.in.Params,
+		onDelta: func(text, reasoning string) {
+			r.rt.srv.bus.Emit(r.sid, "delta", map[string]string{"text": text, "reasoning": reasoning})
+		}}
+}
+
+// wire converts transcript messages to the OpenAI request format.
+func wire(path []*Msg, lacks senses) []map[string]any {
+	out := []map[string]any{}
+	asText := map[string]bool{}
+	answered := map[string]bool{}
+	for _, m := range path {
+		if m.Role == "tool" {
+			answered[m.CallID] = true
+		}
+	}
+	// Many chat templates insist on alternating roles, so neighbouring user messages become one.
+	user := func(content any) {
+		if n := len(out); n > 0 && out[n-1]["role"] == "user" {
+			out[n-1]["content"] = joinContent(out[n-1]["content"], content)
+			return
+		}
+		out = append(out, map[string]any{"role": "user", "content": content})
+	}
+	for _, m := range path {
+		switch m.Role {
+		case "summary":
+			user("Summary of the conversation so far:\n" + m.Content)
+		case "tool":
+			if asText[m.CallID] {
+				user("<tool_response name=\"" + m.Name + "\">\n" + m.Content + "\n</tool_response>")
+			} else {
+				out = append(out, map[string]any{"role": "tool", "tool_call_id": m.CallID, "content": m.Content})
+			}
+		case "assistant":
+			_, text := cutThink(m.Content) // reasoning is for the reader, not for the next model
+			calls := []ToolCall{}
+			for _, c := range m.Calls {
+				if m.TextCalls {
+					asText[c.ID] = true
+				} else if answered[c.ID] { // a cancelled run can leave calls without results
+					calls = append(calls, c)
+				}
+			}
+			if text == "" && len(m.Calls) == 0 {
+				text = "(stopped before answering)"
+			}
+			w := map[string]any{"role": "assistant", "content": text}
+			if len(calls) > 0 {
+				w["tool_calls"] = calls
+			}
+			out = append(out, w)
+		case "user":
+			text := m.Content
+			var parts []map[string]any
+			for _, a := range m.Attachments {
+				switch {
+				case a.Type == "image" && lacks.sight || a.Type == "audio" && lacks.hearing:
+					text += "\n\n[" + a.Type + " attached: " + a.Name + ". This model cannot open it.]"
+				case a.Type == "image":
+					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:" + a.Mime + ";base64," + a.Data}})
+				case a.Type == "audio":
+					f := "wav"
+					if strings.Contains(a.Mime, "mpeg") || strings.Contains(a.Mime, "mp3") {
+						f = "mp3"
+					}
+					parts = append(parts, map[string]any{"type": "input_audio", "input_audio": map[string]string{"data": a.Data, "format": f}})
+				default:
+					text += "\n\n```" + a.Name + "\n" + a.Data + "\n```"
+				}
+			}
+			var content any = text
+			if len(parts) > 0 {
+				content = append([]map[string]any{{"type": "text", "text": text}}, parts...)
+			}
+			user(content)
+		}
+	}
+	return out
+}
+
+// joinContent puts the contents of two user messages into one.
+func joinContent(a, b any) any {
+	if x, ok := a.(string); ok {
+		if y, ok := b.(string); ok {
+			return x + "\n\n" + y
+		}
+	}
+	list := func(c any) []map[string]any {
+		if s, ok := c.(string); ok {
+			return []map[string]any{{"type": "text", "text": s}}
+		}
+		return c.([]map[string]any)
+	}
+	return slices.Concat(list(a), list(b))
+}
+
+type chunk struct {
+	Choices []struct {
+		Delta struct {
+			Content   string `json:"content"`
+			Reasoning string `json:"reasoning_content"` // llama.cpp, vLLM, DeepSeek
+			Thinking  string `json:"reasoning"`         // Ollama, OpenRouter
+			Calls     []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
+		Finish string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage    *Usage          `json:"usage"`
+	Timings  *Timings        `json:"timings"`
+	Progress *Progress       `json:"prompt_progress"`
+	Error    json.RawMessage `json:"error"`
+}
+
+// Progress is how far llama-server has read the prompt.
+type Progress struct {
+	Total     int `json:"total"`
+	Cache     int `json:"cache"`
+	Processed int `json:"processed"`
+}
+
+// request is one completion: what to send, to whom, and who watches.
+type request struct {
+	up      *Upstream
+	info    ServerInfo
+	model   string
+	effort  Effort
+	sid     string // session that shows the live numbers; empty for background work
+	msgs    []map[string]any
+	tools   []ToolDef
+	params  Params
+	prefill bool // the last message is the start of the reply
+	cold    bool // measure without the server's prompt cache
+	onDelta func(text, reasoning string)
+	onLive  func(Live)
+}
+
+// Sampling fields: the first list works with every OpenAI-style server, the second is llama.cpp's own.
+var (
+	commonFields = []string{"temperature", "top_p", "seed", "max_tokens", "stop"}
+	llamaFields  = []string{"top_k", "min_p", "repeat_penalty", "grammar", "json_schema"}
+)
+
+func (q request) body() map[string]any {
+	req := map[string]any{"messages": q.msgs, "stream": true, "stream_options": map[string]any{"include_usage": true}}
+	llama := q.info.Kind == kindLlama
+	set := func(k string) any {
+		if v, ok := q.params[k]; ok && v != nil && v != "" {
+			return v
+		}
+		return nil
+	}
+	for _, k := range commonFields {
+		if v := set(k); v != nil {
+			req[k] = v
+		}
+	}
+	if llama {
+		req["timings_per_token"], req["return_progress"], req["cache_prompt"] = true, true, !q.cold
+		for _, k := range llamaFields {
+			if v := set(k); v != nil {
+				req[k] = v
+			}
+		}
+	} else if v := set("json_schema"); v != nil {
+		req["response_format"] = map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "reply", "schema": v}}
+	}
+	if q.model != "" {
+		req["model"] = q.model
+	}
+	if len(q.tools) > 0 {
+		req["tools"] = q.tools
+	}
+	q.effort.apply(req, q.info.Kind)
+	if q.prefill && llama { // a reply cannot be continued with its reasoning switched on
+		delete(req, "reasoning_effort")
+		delete(req, "thinking_budget_tokens")
+		req["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+	}
+	for _, k := range slices.Collect(maps.Keys(req)) {
+		if q.up.refuses(q.model, k) {
+			yield(req, k)
+		}
+	}
+	return req
+}
+
+// optional are the fields a request can do without when a server turns them down.
+var optional = []string{"reasoning_effort", "max_tokens", "temperature", "top_p", "seed", "stop", "stream_options", "response_format"}
+
+// yield gives in to a server that refuses a field and says what it did.
+func yield(req map[string]any, field string) string {
+	v := req[field]
+	delete(req, field)
+	if field == "max_tokens" { // newer OpenAI models renamed it
+		req["max_completion_tokens"] = v
+		return "The server wants max_completion_tokens instead of max_tokens."
+	}
+	return "The server refused " + field + ". Sent without it."
+}
+
+// refusedField finds the optional field an error message complains about.
+func refusedField(err error, req map[string]any) string {
+	if code := statusOf(err); code != http.StatusBadRequest && code != http.StatusUnprocessableEntity {
+		return ""
+	}
+	if _, long := overflow(err); long {
+		return ""
+	}
+	for _, k := range optional {
+		words := k
+		if k == "reasoning_effort" {
+			words = "reasoning|reasoning_effort|think|thinking"
+		}
+		if _, sent := req[k]; sent && regexp.MustCompile(`(?i)\b(`+words+`)\b`).MatchString(err.Error()) {
+			return k
+		}
+	}
+	return ""
+}
+
+// open sends the request, waits while the server is starting or busy, and drops fields it refuses.
+func (rt *Runtime) open(ctx context.Context, q request, x *Exchange) (*http.Response, error) {
+	note := func(text string) {
+		if q.sid != "" {
+			rt.srv.bus.Emit(q.sid, "phase", map[string]string{"text": text})
+		}
+	}
+	req := q.body()
+	for waits := 0; ; {
+		b, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		x.sending(b)
+		res, err := q.up.do(ctx, "POST", "/v1/chat/completions", b)
+		x.answered(res, err)
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		if k := refusedField(err, req); k != "" { // every round removes a field, so this ends
+			if level, _ := req[k].(string); k == "reasoning_effort" {
+				q.up.refuse(q.model, effortPrefix+level)
+				delete(req, k)
+				if (level == "xhigh" || level == "max") && !q.up.refuses(q.model, effortPrefix+"high") {
+					req[k] = "high"
+				}
+				note("The server refused reasoning effort " + level + ".")
+			} else {
+				q.up.refuse(q.model, k)
+				note(yield(req, k))
+			}
+			continue
+		}
+		var se *statusError
+		errors.As(err, &se)
+		busy := se != nil && (se.Code == http.StatusServiceUnavailable || se.Code == http.StatusTooManyRequests)
+		pause := backoff(waits)
+		switch {
+		case busy && se.Code == http.StatusServiceUnavailable && q.info.Kind == kindLlama: // Stop or the idle limit ends this
+			note("The server is loading its model…")
+			pause = time.Second
+		case (busy || isDial(err)) && waits < retries:
+			if se != nil {
+				pause = max(se.Wait, pause)
+			}
+			note(fmt.Sprintf("The server is not ready. Trying again in %.0f s…", math.Ceil(pause.Seconds())))
+		default:
+			return nil, err
+		}
+		waits++
+		if err := sleep(ctx, pause); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// ticking calls tick whenever data arrives.
+type ticking struct {
+	io.Reader
+	tick func()
+}
+
+func (t ticking) Read(p []byte) (int, error) {
+	n, err := t.Reader.Read(p)
+	if n > 0 {
+		t.tick()
+	}
+	return n, err
+}
+
+// complete streams one model reply. On cancel it returns what arrived so far plus the error.
+func (rt *Runtime) complete(ctx context.Context, q request) (*Msg, error) {
+	m := &Msg{Role: "assistant", Model: q.model}
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	limit := time.Duration(rt.srv.prefs.num("timeout_s", 300, 10, 3600)) * time.Second
+	idle := time.AfterFunc(limit, func() {
+		stop(fmt.Errorf("the server sent nothing for %.0f seconds; the limit is in Settings", limit.Seconds()))
+	})
+	defer idle.Stop()
+
+	mt := newMeter(time.Now)
+	x := rt.srv.inspect.begin(q)
+	var content, reasoning strings.Builder
+	var last Timings
+	var usage *Usage
+	finish := ""
+	calls := map[int]*ToolCall{}
+	res, err := rt.open(ctx, q, x)
+	if err == nil {
+		err = readSSE(ticking{res.Body, func() { idle.Reset(limit) }}, func(data []byte) error {
+			x.chunk(data)
+			var c chunk
+			if err := json.Unmarshal(data, &c); err != nil {
+				return fmt.Errorf("the server sent a broken chunk: %w", err)
+			}
+			if len(c.Error) > 0 && string(c.Error) != "null" {
+				return errors.New("the server stopped with an error: " + explain(http.StatusInternalServerError, data))
+			}
+			if c.Timings != nil {
+				last = *c.Timings
+				q.up.mu.Lock()
+				q.up.timings = last
+				q.up.mu.Unlock()
+			}
+			if c.Usage != nil {
+				usage = c.Usage
+			}
+			if c.Progress != nil && q.sid != "" {
+				rt.srv.bus.Emit(q.sid, "progress", c.Progress)
+			}
+			text, thought, called := "", "", ""
+			for _, ch := range c.Choices {
+				text += ch.Delta.Content
+				thought += ch.Delta.Reasoning + ch.Delta.Thinking
+				finish = cmp.Or(ch.Finish, finish)
+				for _, d := range ch.Delta.Calls {
+					t := calls[d.Index]
+					if t == nil {
+						t = &ToolCall{ID: cmp.Or(d.ID, "call_"+randID(4)), Type: "function"}
+						calls[d.Index] = t
+					}
+					t.Function.Name += d.Function.Name
+					t.Function.Arguments += d.Function.Arguments
+					called += d.Function.Name + d.Function.Arguments
+				}
+			}
+			mt.add(text, thought, called, c.Timings)
+			if text != "" || thought != "" {
+				content.WriteString(text)
+				reasoning.WriteString(thought)
+				if q.onDelta != nil {
+					q.onDelta(text, thought)
+				}
+			}
+			if l, ok := mt.due(); ok {
+				if q.sid != "" {
+					rt.srv.bus.Emit(q.sid, "stream", l)
+				}
+				if q.onLive != nil {
+					q.onLive(l)
+				}
+			}
+			return nil
+		})
+		res.Body.Close()
+		if wasCut(err) {
+			err = &netError{"the server closed the connection before the reply was complete", err}
+		}
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if cause := context.Cause(ctx); err != nil && cause != nil {
+		err = cause
+	}
+	m.Reasoning = reasoning.String()
+	thought, answer := cutThink(content.String())
+	if m.Content = answer; thought != "" {
+		m.Reasoning = strings.TrimSpace(m.Reasoning + "\n" + thought)
+	}
+	m.Stats = mt.stats(last, usage)
+	if finish == "length" {
+		m.Stats.Finish = finish
+	}
+	m.Stats.Cost = q.up.price(m.Stats)
+	for _, i := range slices.Sorted(maps.Keys(calls)) {
+		m.Calls = append(m.Calls, *calls[i])
+	}
+	x.end(err, m.Stats)
+	if m.Stats.GenN > 0 {
+		rt.srv.tally.add(q.up.ep, q.model, m.Stats)
+	}
+	return m, err
+}
+
+func (r *run) loop(ctx context.Context) error {
+	rt := r.rt
+	if err := r.prepare(ctx); err != nil {
+		return err
+	}
+	last, same := "", 0
+	broken := map[string]int{}
+	share := 1.0
+	for step := 0; step < r.effort.Steps; step++ {
+		rt.mu.Lock()
+		notes := rt.inbox[r.sid]
+		delete(rt.inbox, r.sid)
+		rt.mu.Unlock()
+		s, err := rt.srv.store().Load(r.sid)
+		if err != nil {
+			return err
+		}
+		if step == 0 && r.ultra != nil && len(s.Todos) > 0 && len(openTodos(s.Todos)) == 0 { // the last task's finished plan
+			if err := rt.setTodos(r.sid, nil); err != nil {
+				return err
+			}
+			s.Todos = nil
+		}
+		for _, n := range notes {
+			m := &Msg{Parent: s.Head, Role: "user", Content: "[message from another session] " + n}
+			if err := rt.add(r.sid, m); err != nil {
+				return err
+			}
+			s.Msgs, s.Head = append(s.Msgs, m), m.ID
+		}
+		tools := r.tools(s, nil)
+		req, err := r.assemble(s, s.path(s.Head), tools, share)
+		if err != nil {
+			return err
+		}
+		saved := r.saved(ctx, req)
+		m, cerr := rt.complete(ctx, r.request(req, tools))
+		if fit, long := overflow(cerr); long && m.Content+m.Reasoning == "" && share > .1 {
+			share *= fit // the estimate was too low: send less of the history
+			step--
+			continue
+		}
+		m.Parent = s.Head
+		r.stamp(m)
+		m.Stats.SavedN, m.Stats.SavedEst = saved()
+		r.learn(req, tools, m.Stats)
+		if len(tools) > 0 && len(m.Calls) == 0 && cerr == nil {
+			m.Calls = textCalls(m.Content, tools)
+			m.TextCalls = m.Calls != nil
+		}
+		if m.Content != "" || m.Reasoning != "" || len(m.Calls) > 0 {
+			if err := rt.add(r.sid, m); err != nil {
+				return err
+			}
+		}
+		if cerr != nil {
+			return cerr
+		}
+		if len(m.Calls) == 0 {
+			if r.ultra == nil || m.ID == "" {
+				return nil
+			}
+			text := r.ultra.next(s.Todos, m.Content)
+			if text == "" {
+				return nil
+			}
+			n := &Msg{Parent: m.ID, Role: "user", Name: "ultracode", Auto: true, Content: text}
+			r.stamp(n)
+			if err := rt.add(r.sid, n); err != nil {
+				return err
+			}
+			continue
+		}
+		parent := m.ID
+		key := ""
+		for _, c := range m.Calls {
+			key += c.Function.Name + c.Function.Arguments
+		}
+		if key == last {
+			same++
+		} else {
+			last, same = key, 0
+		}
+		if same == 2 { // small models can loop on a failing call until the step limit
+			return errors.New("stopped: the model repeated the same tool call three times")
+		}
+		stuck := false
+		for _, c := range m.Calls {
+			res := r.call(ctx, s, c)
+			res.Parent, res.Role, res.CallID, res.Name = parent, "tool", c.ID, c.Function.Name
+			if err := rt.add(r.sid, res); err != nil {
+				return err
+			}
+			parent = res.ID
+			if r.ultra != nil {
+				r.ultra.saw(c.Function.Name, res.Content)
+			}
+			if strings.HasPrefix(res.Content, "error: ") {
+				k := c.Function.Name + c.Function.Arguments
+				broken[k]++
+				stuck = stuck || broken[k] == 3
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if stuck { // catches edit/read/edit loops that the consecutive check misses
+			return errors.New("stopped: the same tool call failed three times")
+		}
+	}
+	return fmt.Errorf("stopped after %d tool steps, the limit at %s effort", r.effort.Steps, r.effort.Tier)
+}
+
+// learn improves the token estimate for this model. Images would distort it: their cost is not in the text.
+func (r *run) learn(req assembled, tools []ToolDef, st *Stats) {
+	for _, m := range req.Msgs {
+		if _, parts := m["content"].([]map[string]any); parts {
+			return
+		}
+	}
+	r.up.learn(r.model, len(req.sent)+len(schemas(tools)), st.PromptN+st.CacheN)
+}
+
+// schemas is the text the tool definitions add to a prompt.
+func schemas(tools []ToolDef) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(tools)
+	return string(b)
+}
+
+// saved counts, while the reply is being written, the prompt tokens the session memory left out.
+func (r *run) saved(ctx context.Context, a assembled) func() (int, bool) {
+	if !a.Shortened {
+		return func() (int, bool) { return 0, false }
+	}
+	type result struct {
+		n   int
+		est bool
+	}
+	c := make(chan result, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		full, ok1 := r.up.count(ctx, r.model, a.full)
+		sent, ok2 := r.up.count(ctx, r.model, a.sent)
+		c <- result{max(0, full-sent), !ok1 || !ok2}
+	}()
+	return func() (int, bool) { v := <-c; return v.n, v.est }
+}
+
+// extend asks the model to carry on from a reply and stores the longer text as a sibling branch.
+func (rt *Runtime) extend(ctx context.Context, sid string, s *Session, old *Msg, in SendReq) error {
+	r := rt.newRun(s, in)
+	r.agent, r.ultra = false, nil
+	if err := r.prepare(ctx); err != nil {
+		return err
+	}
+	if !r.info.Caps.Continue {
+		return errors.New("this server cannot continue a reply; ask for the rest in a new message")
+	}
+	a, err := r.assemble(s, s.path(old.ID), nil, 1)
+	if err != nil {
+		return err
+	}
+	if err := rt.srv.store().append(sid, rec{T: "head", ID: old.Parent}); err != nil {
+		return err
+	}
+	rt.srv.bus.Emit(sid, "delta", map[string]string{"text": old.Content, "reasoning": old.Reasoning})
+	q := r.request(a, nil)
+	q.prefill = true
+	m, cerr := rt.complete(ctx, q)
+	m.Parent = old.Parent
+	m.Content = old.Content + strings.TrimPrefix(m.Content, old.Content) // some servers echo the prefix
+	m.Reasoning = old.Reasoning + m.Reasoning
+	r.stamp(m)
+	if m.Content == old.Content && m.Reasoning == old.Reasoning { // nothing new arrived
+		if err := rt.srv.store().append(sid, rec{T: "head", ID: old.ID}); err != nil {
+			return err
+		}
+		return cmp.Or(cerr, errors.New("the model had nothing to add"))
+	}
+	if err := rt.add(sid, m); err != nil {
+		return err
+	}
+	return cerr
+}
+
+func (rt *Runtime) setTodos(sid string, todos []Todo) error {
+	if todos == nil {
+		todos = []Todo{}
+	}
+	if err := rt.srv.store().append(sid, rec{T: "todo", Todos: todos}); err != nil {
+		return err
+	}
+	rt.srv.bus.Emit(sid, "todo", todos)
+	return nil
+}
+
+// compact has the model write a summary that later requests start from.
+func (rt *Runtime) compact(ctx context.Context, sid string) error {
+	s, err := rt.srv.store().Load(sid)
+	if err != nil {
+		return err
+	}
+	r := rt.newRun(s, SendReq{})
+	if err := r.prepare(ctx); err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, m := range wire(s.path(s.Head), senses{true, true}) {
+		c, _ := m["content"].(string)
+		fmt.Fprintf(&b, "%s: %s\n", m["role"], clip(c, 1200))
+	}
+	if b.Len() == 0 {
+		return errors.New("nothing to compact")
+	}
+	r.phase("Writing a summary…")
+	room := r.info.budget()
+	msgs := []map[string]any{{"role": "user", "content": "Summarize this session for continuing the work: goal, decisions, files changed, open items. Be brief.\n\n" + clip(b.String(), room*2)}}
+	m, err := rt.complete(ctx, request{up: r.up, info: r.info, model: r.model, effort: planEffort("low", r.info), msgs: msgs,
+		params: Params{"max_tokens": min(800, room/5), "temperature": 0.2}})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(m.Content) == "" {
+		return errors.New("model returned an empty summary; history kept")
+	}
+	r.stamp(m)
+	m.Role, m.Parent, m.Reasoning, m.Calls, m.Stats = "summary", s.Head, "", nil, nil
+	return rt.add(sid, m)
+}
+
+func (rt *Runtime) Compact(sid string) error {
+	if _, err := rt.srv.store().Load(sid); err != nil {
+		return err
+	}
+	return rt.start(sid, func(ctx context.Context) error { return rt.compact(ctx, sid) })
+}
+
+// peek is a run that is only looked at: it loads no model and works without a server.
+func (rt *Runtime) peek(sid string, in SendReq) (*Session, *run, error) {
+	s, err := rt.srv.store().Load(sid)
+	if err != nil {
+		return nil, nil, err
+	}
+	r := rt.newRun(s, in)
+	if r.up, err = rt.srv.eps.get(r.choice.Endpoint); err != nil {
+		r.up = rt.srv.up()
+	}
+	r.info = r.up.known()
+	r.model = cmp.Or(r.choice.Model, r.info.Model)
+	if e := find(r.info.Models, r.model); r.model != r.info.Model && e.NCtx > 0 {
+		r.info.NCtx = e.NCtx
+	}
+	r.effort = planEffort(r.choice.Effort, r.info)
+	return s, r, nil
+}
+
+// Recall shows the shared memory of a session: what is pinned, what the next request would hold, and what
+// each depth saves.
+func (rt *Runtime) Recall(ctx context.Context, sid string, agent bool) (any, error) {
+	s, r, err := rt.peek(sid, SendReq{Agent: agent})
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	path := s.path(s.Head)
+	view, extra := path, 0
+	if n := len(path); n == 0 || path[n-1].Role != "user" { // stand-in for the message to come
+		view, extra = append(slices.Clone(path), &Msg{ID: "next", Role: "user"}), 1
+	}
+	tools := r.tools(s, nil)
+	depth := depthOr(r.choice.Memory)
+	modes, full := map[string]any{}, -1
+	fixed, exact := r.up.count(ctx, r.model, schemas(tools))
+	var now assembled
+	for _, d := range depths {
+		r.choice.Memory = d
+		a, err := r.assemble(s, view, tools, 1)
+		if full < 0 {
+			n, ok := r.up.count(ctx, r.model, a.full)
+			full, exact = n+fixed, exact && ok
+		}
+		sent, ok := r.up.count(ctx, r.model, a.sent)
+		exact = exact && ok
+		sent += fixed
+		v := map[string]any{"sent": sent, "saved": 0, "turns": a.Turns - extra, "kept": a.Kept - extra, "shortened": a.Shortened}
+		if a.Shortened { // the same text can differ by a token
+			v["saved"] = max(0, full-sent)
+		}
+		if err != nil {
+			v["error"] = err.Error()
+		}
+		modes[d] = v
+		if d == depth {
+			now = a
+		}
+	}
+	return map[string]any{"depth": depth, "model": r.model, "n_ctx": r.info.NCtx, "reserve": r.effort.Reserve, "full": full, "exact": exact,
+		"modes": modes, "ledger": now.Ledger, "handoff": now.Handoff, "facts": append([]Fact{}, s.Facts...), "plan": s.Todos,
+		"files": append([]string{}, changed(path)...), "failing": append([]string{}, failing(path, nil)...)}, nil
+}
+
+// Context reports the token budget by section, using the server's tokenizer where it has one.
+func (rt *Runtime) Context(ctx context.Context, sid string, agent bool) (any, error) {
+	s, r, err := rt.peek(sid, SendReq{Agent: agent})
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	count := func(text string) int { n, _ := r.up.count(ctx, r.model, text); return n }
+	tools := r.tools(s, nil)
+	mem := clip(rt.Memory(s.Root), max(1000, r.info.budget()/2))
+	sys := r.system(s, tools, r.info.budget())
+	var hist, toolOut strings.Builder
+	for _, m := range wire(s.path(s.Head), senses{}) {
+		text := flat([]map[string]any{m})
+		if m["role"] == "tool" {
+			toolOut.WriteString(text)
+		} else {
+			hist.WriteString(text)
+		}
+	}
+	memN := count(mem)
+	return map[string]any{"n_ctx": r.info.NCtx, "parts": []map[string]any{
+		{"name": "system", "tokens": max(0, count(sys)-memN)}, {"name": "memory", "tokens": memN},
+		{"name": "tools", "tokens": count(schemas(tools))}, {"name": "messages", "tokens": count(hist.String())},
+		{"name": "tool results", "tokens": count(toolOut.String())}}}, nil
+}

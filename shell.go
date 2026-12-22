@@ -19,11 +19,8 @@ func (s *Server) setProject(dir string) error {
 	if s.agents.AnyRunning() {
 		return errBusy
 	}
-	// shortcut: unsynchronised swap; only this user-initiated dialog changes it, while nothing runs.
-	s.project, s.store = abs, NewStore(filepath.Join(s.home, "projects", slug(abs)), abs)
-	st := loadState(s.home)
-	st.Project = abs
-	return saveState(s.home, st)
+	s.ws.Store(newWorkspace(s.home, abs))
+	return updateState(s.home, func(st *appState) { st.Project = abs })
 }
 
 func (s *Server) shellRoutes(m *http.ServeMux) {
@@ -56,6 +53,16 @@ func (s *Server) shellRoutes(m *http.ServeMux) {
 		}
 		return nil, s.shell.OpenURL(u.String())
 	})
+	m.HandleFunc("POST /api/window", api(func(r *http.Request) (any, error) {
+		if s.shell == nil {
+			return nil, errNoShell
+		}
+		in, err := body[struct{ Dark bool }](r)
+		if err == nil {
+			s.shell.Theme(in.Dark)
+		}
+		return nil, err
+	}))
 	route("/api/save", func(in struct{ Kind, URL, Name, Content string }) (any, error) {
 		return nil, s.shell.Save(filepath.Base(in.Name), []byte(in.Content))
 	})

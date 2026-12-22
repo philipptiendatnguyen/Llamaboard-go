@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 func setProcGroup(c *exec.Cmd) { c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
@@ -29,6 +30,10 @@ func rss() uint64 {
 }
 
 func hideWindow(*exec.Cmd) {}
+
+func webviewDir(string) string { return "" } // the system decides
+
+func paintFrame(unsafe.Pointer, bool, [3]uint8, [3]uint8) {} // the title bar follows the system
 
 func attachConsole() {}
 

@@ -19,9 +19,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,25 +32,46 @@ var webFS embed.FS
 type Server struct {
 	cfg     *Config
 	home    string // ~/.obsidian-cc
-	project string
+	ws      atomic.Pointer[workspace]
 	token   string
 	lan     bool
 	port    string
-	up      *Upstream
+	eps     *Endpoints
+	prefs   *Prefs
+	tally   *usageBook
+	inspect *Inspector
+	lab     Lab
 	bus     *Bus
-	store   *Store
 	agents  *Runtime
 	mcp     *MCP
 	launch  *Launcher
 	shell   Shell         // nil in --headless mode
-	quit    chan struct{} // ends the telemetry loop when the project changes
+	quit    chan struct{} // ends the telemetry loop
+	poke    chan struct{} // makes it run now
+	hidden  atomic.Bool   // the window is minimised, so nobody needs live numbers
 }
+
+// workspace is the project folder with its transcripts, swapped as one value so no request sees half a change.
+type workspace struct {
+	project string
+	store   *Store
+}
+
+func newWorkspace(home, dir string) *workspace {
+	return &workspace{dir, NewStore(filepath.Join(home, "projects", slug(dir)), dir)}
+}
+
+func (s *Server) project() string { return s.ws.Load().project }
+func (s *Server) store() *Store   { return s.ws.Load().store }
+func (s *Server) up() *Upstream   { return s.eps.active() }
 
 // Shell is what the native window provides to the HTTP handlers.
 type Shell interface {
 	Pick(kind string) (string, error)
 	Save(name string, data []byte) error
 	OpenURL(url string) error
+	OpenDir(path string) error
+	Theme(dark bool)
 }
 
 const csp = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; " +
@@ -62,8 +84,9 @@ func main() {
 	upstream := flag.String("upstream", "", "llama-server URL (default from settings, else http://127.0.0.1:9931)")
 	project := flag.String("project", "", "project directory the agent works in")
 	flag.Parse()
+	runtime.GOMAXPROCS(min(4, runtime.GOMAXPROCS(0))) // it mostly waits, and each processor keeps memory of its own
 	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(80 << 20)
+	debug.SetMemoryLimit(48 << 20) // far above what it needs; a huge chat makes it collect more often instead of growing
 	if !*headless {
 		runDesktop(*upstream, *project)
 		return
@@ -84,6 +107,7 @@ func main() {
 	_, s.port, _ = net.SplitHostPort(ln.Addr().String())
 	s.mcp.Start(s.cfg.MCP)
 	go s.telemetryLoop()
+	go s.updateLoop()
 	show := "127.0.0.1"
 	if s.lan {
 		if ips := lanIPs(); len(ips) > 0 {
@@ -92,7 +116,7 @@ func main() {
 		log.Print("LAN mode is plain HTTP: the token can be sniffed. Use it only on a trusted network or over a VPN.")
 	}
 	fmt.Printf("Llamaboard-go  http://%s/#token=%s\nproject   %s\nupstream  %s\n",
-		net.JoinHostPort(show, s.port), s.token, s.project, s.up.URL())
+		net.JoinHostPort(show, s.port), s.token, s.project(), s.up().URL())
 	srv := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	log.Fatal(srv.Serve(ln))
 }
@@ -138,7 +162,16 @@ func newServer(addr, token, upstream, project string) (*Server, error) {
 	if upstream != "" {
 		cfg.Upstream = upstream
 	}
-	up, err := NewUpstream(cfg.Upstream, cfg.APIKey)
+	noteSecret(token)
+	eps, err := newEndpoints(home, cfg)
+	if err != nil {
+		return nil, err
+	}
+	prefs, err := newPrefs(home)
+	if err != nil {
+		return nil, err
+	}
+	tally, err := newUsageBook(home)
 	if err != nil {
 		return nil, err
 	}
@@ -149,8 +182,9 @@ func newServer(addr, token, upstream, project string) (*Server, error) {
 	if abs, err = filepath.EvalSymlinks(abs); err != nil {
 		return nil, fmt.Errorf("project: %w", err)
 	}
-	s := &Server{cfg: cfg, home: home, project: abs, token: token, lan: lan, port: port, up: up, bus: NewBus(), launch: &Launcher{}, quit: make(chan struct{})}
-	s.store = NewStore(filepath.Join(home, "projects", slug(abs)), abs)
+	s := &Server{cfg: cfg, home: home, token: token, lan: lan, port: port, eps: eps, prefs: prefs, tally: tally,
+		inspect: &Inspector{}, bus: NewBus(), launch: &Launcher{}, quit: make(chan struct{}), poke: make(chan struct{}, 1)}
+	s.ws.Store(newWorkspace(home, abs))
 	s.mcp = NewMCP()
 	s.agents = NewRuntime(s)
 	return s, nil
@@ -276,29 +310,19 @@ func body[T any](r *http.Request) (v T, err error) {
 	return
 }
 
-var slashCommands = []string{"help", "model", "plan", "diff", "rewind", "resume", "fork", "context", "compact",
-	"worktree", "hooks", "skills", "skill-doctor", "mcp", "code-review", "init", "memory", "export"}
-
+// state is what the page needs to start. It asks no server, so the window is usable at once.
 func (s *Server) state() map[string]any {
-	names := []map[string]string{}
-	for _, p := range s.cfg.Presets {
-		names = append(names, map[string]string{"name": p.Name, "url": p.URL})
-	}
-	info, err := s.up.Info()
-	st := map[string]any{"project": s.project, "upstream": s.up.URL(), "presets": names,
-		"mode": s.cfg.Mode, "server": info, "slash": slashCommands, "online": err == nil, "lan": s.lan}
-	if err != nil {
-		st["error"] = redact(err.Error())
-	}
-	return st
+	info := s.up().last()
+	return map[string]any{"version": Version, "project": s.project(), "desktop": s.shell != nil, "endpoints": s.eps.list(),
+		"efforts": allEfforts(info), "server": info, "prefs": s.prefs.all(), "mode": s.cfg.Mode, "lan": s.lan}
 }
 
 // sessionRoot resolves the working directory of a session id (empty id means the project).
 func (s *Server) sessionRoot(id string) (string, error) {
 	if id == "" {
-		return s.project, nil
+		return s.project(), nil
 	}
-	sess, err := s.store.Load(id)
+	sess, err := s.store().Load(id)
 	if err != nil {
 		return "", err
 	}
@@ -312,7 +336,7 @@ func (s *Server) handler() http.Handler {
 	mime.AddExtensionType(".json", "application/json")
 	mime.AddExtensionType(".svg", "image/svg+xml")
 	m.Handle("GET /", http.FileServerFS(web))
-	proxy := s.up.Proxy("/llm")
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.up().Proxy("/llm").ServeHTTP(w, r) })
 	m.Handle("GET /llm/", proxy)
 	m.Handle("POST /llm/", proxy)
 
@@ -322,19 +346,27 @@ func (s *Server) handler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range s.cfg.Presets {
+		id := localID
+		for i, p := range s.cfg.Presets {
 			if p.Name == in.Name && in.Name != "" {
-				in.URL, in.Key = p.URL, p.Key
+				id = fmt.Sprintf("preset-%d", i+1)
 			}
 		}
-		if err := s.up.Set(in.URL, in.Key); err != nil {
+		if id == localID {
+			noteSecret(in.Key)
+			if err := s.eps.local().Set(in.URL, in.Key); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := s.eps.use(id); err != nil {
 			return nil, err
 		}
+		s.Poke()
 		return s.state(), nil
 	}))
 	m.HandleFunc("GET /api/events", s.bus.ServeSSE)
 
-	m.HandleFunc("GET /api/sessions", api(func(r *http.Request) (any, error) { return s.store.List() }))
+	m.HandleFunc("GET /api/sessions", api(func(r *http.Request) (any, error) { return s.store().List() }))
 	m.HandleFunc("POST /api/sessions", api(func(r *http.Request) (any, error) {
 		in, err := body[Meta](r)
 		if err != nil {
@@ -351,7 +383,7 @@ func (s *Server) handler() http.Handler {
 		return s.agents.NewSession(in)
 	}))
 	m.HandleFunc("GET /api/sessions/{id}", api(func(r *http.Request) (any, error) {
-		sess, err := s.store.Load(r.PathValue("id"))
+		sess, err := s.store().Load(r.PathValue("id"))
 		if err != nil {
 			return nil, err
 		}
@@ -360,14 +392,24 @@ func (s *Server) handler() http.Handler {
 		return sess, nil
 	}))
 	m.HandleFunc("PATCH /api/sessions/{id}", api(func(r *http.Request) (any, error) {
-		in, err := body[struct{ Title, Folder, Mode *string }](r)
+		in, err := body[struct {
+			Title, Folder, Mode, System *string
+			Pinned                      *bool
+			Tags                        *[]string
+			Choice                      *Choice
+		}](r)
 		if err != nil {
 			return nil, err
 		}
 		if in.Mode != nil && !validMode(*in.Mode) {
 			return nil, errors.New("mode must be plan, ask, auto or restricted")
 		}
-		return nil, s.store.Update(r.PathValue("id"), func(m *Meta) {
+		if in.Choice != nil {
+			if err := in.Choice.check(); err != nil {
+				return nil, err
+			}
+		}
+		return nil, s.store().Update(r.PathValue("id"), func(m *Meta) {
 			if in.Title != nil {
 				m.Title = *in.Title
 			}
@@ -377,6 +419,18 @@ func (s *Server) handler() http.Handler {
 			if in.Mode != nil {
 				m.Mode = *in.Mode
 			}
+			if in.System != nil {
+				m.System = *in.System
+			}
+			if in.Pinned != nil {
+				m.Pinned = *in.Pinned
+			}
+			if in.Tags != nil {
+				m.Tags = *in.Tags
+			}
+			if in.Choice != nil {
+				m.Choice = *in.Choice
+			}
 		})
 	}))
 	m.HandleFunc("DELETE /api/sessions/{id}", api(func(r *http.Request) (any, error) {
@@ -384,7 +438,7 @@ func (s *Server) handler() http.Handler {
 		if s.agents.Running(id) {
 			return nil, errBusy
 		}
-		return nil, s.store.Archive(id)
+		return nil, s.store().Archive(id)
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/send", api(func(r *http.Request) (any, error) {
 		in, err := body[SendReq](r)
@@ -406,7 +460,7 @@ func (s *Server) handler() http.Handler {
 		if s.agents.Running(r.PathValue("id")) {
 			return nil, errBusy
 		}
-		return nil, s.store.SetHead(r.PathValue("id"), in.ID)
+		return nil, s.store().SetHead(r.PathValue("id"), in.ID)
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/delete", api(func(r *http.Request) (any, error) {
 		in, err := body[struct{ ID string }](r)
@@ -416,7 +470,7 @@ func (s *Server) handler() http.Handler {
 		if s.agents.Running(r.PathValue("id")) {
 			return nil, errBusy
 		}
-		return nil, s.store.Delete(r.PathValue("id"), in.ID)
+		return nil, s.store().Delete(r.PathValue("id"), in.ID)
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/edit", api(func(r *http.Request) (any, error) {
 		in, err := body[struct{ ID, Content string }](r)
@@ -426,23 +480,37 @@ func (s *Server) handler() http.Handler {
 		if s.agents.Running(r.PathValue("id")) {
 			return nil, errBusy
 		}
-		return nil, s.store.Revise(r.PathValue("id"), in.ID, in.Content)
+		return nil, s.store().Revise(r.PathValue("id"), in.ID, in.Content)
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/fork", api(func(r *http.Request) (any, error) {
 		in, err := body[idReq](r)
 		if err != nil {
 			return nil, err
 		}
-		return s.store.Fork(r.PathValue("id"), in.ID)
+		return s.store().Fork(r.PathValue("id"), in.ID)
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/compact", api(func(r *http.Request) (any, error) {
 		return nil, s.agents.Compact(r.PathValue("id"))
 	}))
 	m.HandleFunc("GET /api/sessions/{id}/context", api(func(r *http.Request) (any, error) {
-		return s.agents.Context(r.PathValue("id"))
+		return s.agents.Context(r.Context(), r.PathValue("id"), r.URL.Query().Get("agent") == "1")
 	}))
+	m.HandleFunc("GET /api/sessions/{id}/memory", api(func(r *http.Request) (any, error) {
+		return s.agents.Recall(r.Context(), r.PathValue("id"), r.URL.Query().Get("agent") == "1")
+	}))
+	m.HandleFunc("PUT /api/sessions/{id}/facts", api(func(r *http.Request) (any, error) {
+		in, err := body[[]Fact](r)
+		if err != nil {
+			return nil, err
+		}
+		return nil, s.store().SetFacts(r.PathValue("id"), in)
+	}))
+	m.HandleFunc("GET /api/search", api(func(r *http.Request) (any, error) { return s.store().Search(r.Context(), r.URL.Query().Get("q")) }))
+	m.HandleFunc("GET /api/archive", api(func(r *http.Request) (any, error) { return s.store().Archived() }))
+	m.HandleFunc("POST /api/archive/{id}/restore", api(func(r *http.Request) (any, error) { return nil, s.store().Restore(r.PathValue("id")) }))
+	m.HandleFunc("DELETE /api/archive/{id}", api(func(r *http.Request) (any, error) { return nil, s.store().Purge(r.PathValue("id")) }))
 	m.HandleFunc("GET /api/sessions/{id}/checkpoints", api(func(r *http.Request) (any, error) {
-		sess, err := s.store.Load(r.PathValue("id"))
+		sess, err := s.store().Load(r.PathValue("id"))
 		if err != nil {
 			return nil, err
 		}
@@ -460,31 +528,18 @@ func (s *Server) handler() http.Handler {
 		if s.agents.Running(id) {
 			return nil, errBusy
 		}
-		files, err := s.store.Rewind(id, in.Msg, in.Dry)
+		files, err := s.store().Rewind(id, in.Msg, in.Dry)
 		if err == nil && !in.Dry {
 			s.bus.Emit(id, "diff", nil)
 		}
 		return files, err
 	}))
-	m.HandleFunc("GET /api/sessions/{id}/export", func(w http.ResponseWriter, r *http.Request) {
-		sess, err := s.store.Load(r.PathValue("id"))
-		if err != nil {
-			fail(w, http.StatusNotFound, err)
-			return
-		}
-		if r.URL.Query().Get("format") == "md" {
-			w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-			io.WriteString(w, sess.Markdown())
-			return
-		}
-		writeJSON(w, sess)
-	})
 	m.HandleFunc("POST /api/import", api(func(r *http.Request) (any, error) {
 		in, err := body[Session](r)
 		if err != nil {
 			return nil, err
 		}
-		return s.store.Import(in)
+		return s.store().Import(in)
 	}))
 
 	m.HandleFunc("POST /api/approve", api(func(r *http.Request) (any, error) {
@@ -509,7 +564,7 @@ func (s *Server) handler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := s.store.Load(in.To); err != nil {
+		if _, err := s.store().Load(in.To); err != nil {
 			return nil, err
 		}
 		s.agents.Post(in.To, in.Text)
@@ -519,6 +574,14 @@ func (s *Server) handler() http.Handler {
 	s.fileRoutes(m)
 	s.launchRoutes(m)
 	s.shellRoutes(m)
+	s.endpointRoutes(m)
+	s.prefsRoutes(m)
+	s.usageRoutes(m)
+	s.inspectRoutes(m)
+	s.noteRoutes(m)
+	s.labRoutes(m)
+	s.systemRoutes(m)
+	s.dataRoutes(m)
 
 	m.HandleFunc("GET /api/skills", api(func(r *http.Request) (any, error) {
 		root, err := s.sessionRoot(r.URL.Query().Get("s"))
@@ -531,7 +594,7 @@ func (s *Server) handler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		auto, _ := os.ReadFile(s.store.MemoryPath())
+		auto, _ := os.ReadFile(s.store().MemoryPath())
 		return map[string]any{"auto": string(auto), "loaded": s.agents.Memory(root)}, nil
 	}))
 	m.HandleFunc("PUT /api/memory", api(func(r *http.Request) (any, error) {
@@ -539,7 +602,9 @@ func (s *Server) handler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		return nil, writeAtomic(s.store.MemoryPath(), []byte(in.Text), 0o600)
+		return nil, s.store().editMemory(func([]string) ([]string, error) {
+			return strings.Split(strings.TrimRight(lf(in.Text), "\n"), "\n"), nil
+		})
 	}))
 	m.HandleFunc("GET /api/remote", api(func(r *http.Request) (any, error) {
 		if !s.lan {
@@ -559,12 +624,4 @@ func (s *Server) handler() http.Handler {
 		return out, nil
 	}))
 	return s.guard(m)
-}
-
-func atoiOr(s string, d int) int {
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return d
-	}
-	return n
 }

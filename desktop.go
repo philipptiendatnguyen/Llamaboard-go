@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 //go:embed build/appicon.png
@@ -36,6 +37,22 @@ func (d *desktop) Save(name string, data []byte) error {
 }
 
 func (d *desktop) OpenURL(url string) error { return d.app.Browser.OpenURL(url) }
+
+func (d *desktop) OpenDir(path string) error { return d.app.Env.OpenFileManager(path, false) }
+
+// frame returns the colours around the page: --bg and --ink of style.css.
+func frame(dark bool) (back, ink [3]uint8) {
+	if dark {
+		return [3]uint8{0, 0, 0}, [3]uint8{0xF5, 0xF5, 0xF7}
+	}
+	return [3]uint8{0xFF, 0xFF, 0xFF}, [3]uint8{0x1D, 0x1D, 0x1F}
+}
+
+func (d *desktop) Theme(dark bool) {
+	back, ink := frame(dark)
+	d.win.SetBackgroundColour(application.NewRGB(back[0], back[1], back[2]))
+	paintFrame(d.win.NativeWindow(), dark, back, ink)
+}
 
 func (d *desktop) show() {
 	d.win.Show()
@@ -84,24 +101,50 @@ func runDesktop(upstream, project string) {
 			UniqueID:               "io.github.philipptiendatnguyen.llamaboard",
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) { d.show() },
 		},
-		Mac:   application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
-		Linux: application.LinuxOptions{ProgramName: "llamaboard-go"},
+		Windows: application.WindowsOptions{WebviewUserDataPath: webviewDir(s.home)},
+		Mac:     application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
+		Linux:   application.LinuxOptions{ProgramName: "llamaboard-go"},
 		OnShutdown: func() {
 			s.launch.Close()
 			s.agents.procs.KillAll()
+			s.tally.flush()
 		},
 	})
-	black := application.NewRGBPtr(0, 0, 0)
-	ink := application.NewRGBPtr(0xF0, 0xF0, 0xF2)
-	theme := &application.WindowTheme{BorderColour: black, TitleBarColour: black, TitleTextColour: ink}
+	dark, look := true, application.NSAppearanceNameDarkAqua
+	switch s.prefs.text("theme") {
+	case "light":
+		dark, look = false, application.NSAppearanceNameAqua
+	case "system":
+		dark, look = d.app.Env.IsDarkMode(), application.DefaultAppearance
+	}
+	back, ink := frame(dark)
+	bar, text := application.NewRGBPtr(back[0], back[1], back[2]), application.NewRGBPtr(ink[0], ink[1], ink[2])
+	colours := &application.WindowTheme{BorderColour: bar, TitleBarColour: bar, TitleTextColour: text}
+	theme := map[bool]application.Theme{true: application.Dark, false: application.Light}[dark]
 	d.win = d.app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title: "Llamaboard-go", Width: 1280, Height: 800, MinWidth: 420, MinHeight: 480,
-		BackgroundColour: application.NewRGB(0, 0, 0),
+		BackgroundColour: application.NewRGB(back[0], back[1], back[2]),
 		URL:              "/#token=" + token,
-		Windows: application.WindowsWindow{Theme: application.Dark,
-			CustomTheme: application.ThemeSettings{DarkModeActive: theme, DarkModeInactive: theme}},
-		Mac: application.MacWindow{Appearance: application.NSAppearanceNameDarkAqua},
+		Windows: application.WindowsWindow{Theme: theme, CustomTheme: application.ThemeSettings{
+			DarkModeActive: colours, DarkModeInactive: colours, LightModeActive: colours, LightModeInactive: colours}},
+		Mac: application.MacWindow{Appearance: look},
 	})
+	hide := func(hidden bool) func(*application.WindowEvent) {
+		return func(*application.WindowEvent) {
+			if s.hidden.Swap(hidden) == hidden {
+				return
+			}
+			s.bus.Emit("", "window", map[string]bool{"hidden": hidden})
+			s.Poke()
+		}
+	}
+	for _, e := range []events.WindowEventType{events.Common.WindowMinimise, events.Common.WindowHide} {
+		d.win.OnWindowEvent(e, hide(true))
+	}
+	for _, e := range []events.WindowEventType{events.Common.WindowUnMinimise, events.Common.WindowRestore, events.Common.WindowShow,
+		events.Common.WindowMaximise, events.Common.WindowFocus} {
+		d.win.OnWindowEvent(e, hide(false))
+	}
 
 	menu := d.app.NewMenu()
 	menu.Add("Show").OnClick(func(*application.Context) { d.show() })
@@ -134,7 +177,10 @@ func runDesktop(upstream, project string) {
 	}()
 	s.mcp.Start(s.cfg.MCP)
 	go s.telemetryLoop()
-	go s.launch.Connect(s)
+	go s.updateLoop()
+	if s.up() == s.eps.local() { // another server was chosen last time: leave llama-server alone
+		go s.launch.Connect(s)
+	}
 	if err := d.app.Run(); err != nil {
 		fatal(err)
 	}

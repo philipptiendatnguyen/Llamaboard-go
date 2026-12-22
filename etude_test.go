@@ -17,6 +17,18 @@ import (
 	"time"
 )
 
+// TestMain keeps every test away from the real data folder.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "llamaboard-test-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("ETUDE_HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
+
 func read(t *testing.T, p string) string {
 	t.Helper()
 	b, err := os.ReadFile(p)
@@ -166,6 +178,25 @@ func TestHunkAcceptReject(t *testing.T) {
 		if err := st.Resolve(sess, "f", "stale", "reject"); err == nil {
 			t.Fatal("stale hunk must be refused")
 		}
+		if repo { // several files through one git process: with spaces, empty, without a last line break, new
+			for name, text := range map[string]string{"a b 12": "x", "empty": "", "ü.txt": "one\ntwo"} {
+				must(t, writeFile(root, name, []byte(text)))
+			}
+			_, err := git(root, "", "add", "-A")
+			must(t, err)
+			for _, name := range []string{"a b 12", "empty", "new", "ü.txt"} {
+				must(t, writeFile(root, name, []byte("now "+name+"\n")))
+			}
+			d, err := st.Diff(sess)
+			must(t, err)
+			got := ""
+			for _, f := range d {
+				got += f.Path + "|" + f.Note + "|" + strings.ReplaceAll(strings.Join(f.Hunks[0].Lines, ""), "\n", " ") + "\n"
+			}
+			if want := "new|new file|+now new \na b 12||-x+now a b 12 \nempty||+now empty \nü.txt||-one -two+now ü.txt \n"; got != want {
+				t.Fatalf("got\n%swant\n%s", got, want)
+			}
+		}
 	}
 }
 
@@ -207,6 +238,25 @@ func TestSSE(t *testing.T) {
 	must(t, readSSE(strings.NewReader("data: unterminated"), func(d []byte) error { got = append(got, string(d)); return nil }))
 	if len(got) != 1 {
 		t.Fatal("final event without blank line lost")
+	}
+	long := strings.Repeat("x", 200<<10) // longer than the read buffer
+	got = nil
+	must(t, readSSE(strings.NewReader("data: a\n\ndata: "+long+"\n\ndata:\n\ndata: b\n\n"), func(d []byte) error { got = append(got, string(d)); return nil }))
+	if len(got) != 3 || got[0] != "a" || got[1] != long || got[2] != "b" {
+		t.Fatal("a long line was broken", len(got))
+	}
+	if err := readSSE(strings.NewReader("data: "+strings.Repeat(long, 100)), func([]byte) error { return nil }); err == nil {
+		t.Fatal("an endless line must be refused")
+	}
+}
+
+func TestListLen(t *testing.T) {
+	for in, want := range map[string]listLen{`[]`: 0, `[ ]`: 0, `null`: 0, `[7]`: 1, "[1, 2,\n30]": 3} {
+		var v struct{ Tokens listLen }
+		must(t, json.Unmarshal([]byte(`{"tokens":`+in+`}`), &v))
+		if v.Tokens != want {
+			t.Errorf("%s: %d", in, v.Tokens)
+		}
 	}
 }
 
@@ -371,7 +421,7 @@ func TestAgentLoopApprovalAndGuard(t *testing.T) {
 	if read(t, filepath.Join(proj, "out.txt")) != "hi\n" {
 		t.Fatal("tool did not write")
 	}
-	got, err := s.store.Load(sess.ID)
+	got, err := s.store().Load(sess.ID)
 	must(t, err)
 	roles := ""
 	for _, m := range got.Msgs {
@@ -380,7 +430,7 @@ func TestAgentLoopApprovalAndGuard(t *testing.T) {
 	if roles != "user assistant tool assistant " || len(got.Snaps) != 1 {
 		t.Fatal(roles, got.Snaps)
 	}
-	list, err := s.store.List()
+	list, err := s.store().List()
 	must(t, err)
 	if len(list) != 1 || list[0].Title != "make a file" {
 		t.Fatalf("%+v", list)
@@ -455,7 +505,7 @@ func TestGuardStopsAlternatingFailure(t *testing.T) {
 	for i := 0; s.agents.Running(sess.ID) && i < 500; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
-	got, err := s.store.Load(sess.ID)
+	got, err := s.store().Load(sess.ID)
 	must(t, err)
 	if s.agents.Running(sess.ID) || len(got.Msgs) != 11 { // user + 5 x (assistant, tool)
 		t.Fatal(n, len(got.Msgs))

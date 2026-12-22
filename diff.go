@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const maxFile = 8 << 20
@@ -117,10 +120,24 @@ func writeAtomic(path string, data []byte, mode fs.FileMode) error {
 		return err
 	}
 	tmp := path + ".tmp-" + randID(4)
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	_, err = f.Write(data)
+	err = errors.Join(err, f.Sync(), f.Close())
+	for try := 0; err == nil; try++ {
+		err = os.Rename(tmp, path)
+		if err == nil {
+			return nil
+		}
+		if runtime.GOOS == "windows" && try < 5 { // a virus scanner or sync client can hold the file for a moment
+			time.Sleep(20 * time.Millisecond << try)
+			err = nil
+		}
+	}
+	os.Remove(tmp)
+	return err
 }
 
 func sha(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -541,9 +558,14 @@ func (st *Store) Rewind(sid, msg string, dry bool) ([]FileDiff, error) {
 
 // ---- git and the hunk review panel ----
 
-func git(root string, stdin string, args ...string) (string, error) {
+func gitCmd(root string, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", append([]string{"-C", root, "-c", "core.quotepath=off"}, args...)...)
 	hideWindow(cmd)
+	return cmd
+}
+
+func git(root string, stdin string, args ...string) (string, error) {
+	cmd := gitCmd(root, args...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -557,11 +579,69 @@ func git(root string, stdin string, args ...string) (string, error) {
 
 func isRepo(root string) bool { _, err := git(root, "", "rev-parse", "--git-dir"); return err == nil }
 
+// staged reads files as they are in the git index. One process answers for all of them: starting it takes longer
+// than everything it does.
+type staged struct {
+	cmd *exec.Cmd
+	ask io.WriteCloser
+	out *bufio.Reader
+}
+
+// openStaged returns nil when root is not in a repository. It finds that out while the process is starting.
+func openStaged(root string) (*staged, error) {
+	cmd := gitCmd(root, "cat-file", "--batch")
+	ask, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if cmd.Start() != nil { // git is not installed
+		return nil, nil
+	}
+	g := &staged{cmd, ask, bufio.NewReader(out)}
+	if !isRepo(root) {
+		g.close()
+		return nil, nil
+	}
+	return g, nil
+}
+
+func (g *staged) read(rel string) (text string, ok bool, err error) {
+	if strings.Contains(rel, "\n") { // the question ends at a line break
+		return "", false, nil
+	}
+	if _, err := io.WriteString(g.ask, ":./"+rel+"\n"); err != nil {
+		return "", false, err
+	}
+	head, err := g.out.ReadString('\n') // hash, type and size, or "… missing"
+	if err != nil {
+		return "", false, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(head[strings.LastIndexByte(head, ' ')+1:]))
+	if err != nil {
+		return "", false, nil
+	}
+	b := make([]byte, n+1) // a line break follows
+	if _, err := io.ReadFull(g.out, b); err != nil {
+		return "", false, err
+	}
+	return string(b[:n]), true, nil
+}
+
+func (g *staged) close() {
+	if g != nil {
+		g.ask.Close()
+		g.cmd.Wait()
+	}
+}
+
 // baseline is what a file is compared against: the git index, or the first snapshot (plus accepts).
-func (st *Store) baseline(sess *Session, rel string, repo bool) (string, bool, error) {
-	if repo {
-		out, err := git(sess.Root, "", "cat-file", "blob", ":./"+rel)
-		return out, err == nil, nil
+func (st *Store) baseline(sess *Session, rel string, index *staged) (string, bool, error) {
+	if index != nil {
+		return index.read(rel)
 	}
 	if sum, ok := sess.Accepted[rel]; ok {
 		b, err := os.ReadFile(st.blob(sum))
@@ -608,10 +688,21 @@ func changedPaths(sess *Session, repo bool) ([]string, error) {
 func lf(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
 func (st *Store) Diff(sess *Session) ([]FileDiff, error) {
-	repo := isRepo(sess.Root)
-	paths, err := changedPaths(sess, repo)
+	var paths []string
+	var failed error
+	var list sync.WaitGroup
+	list.Go(func() { paths, failed = changedPaths(sess, true) }) // most projects are repositories, so ask right away
+	index, err := openStaged(sess.Root)
+	list.Wait()
 	if err != nil {
 		return nil, err
+	}
+	defer index.close()
+	if index == nil {
+		paths, failed = changedPaths(sess, false)
+	}
+	if failed != nil {
+		return nil, failed
 	}
 	out := []FileDiff{}
 	for _, p := range paths {
@@ -619,7 +710,7 @@ func (st *Store) Diff(sess *Session) ([]FileDiff, error) {
 			out = append(out, FileDiff{Path: "…", Note: fmt.Sprintf("%d more files not shown", len(paths)-200)})
 			break
 		}
-		base, inBase, err := st.baseline(sess, p, repo)
+		base, inBase, err := st.baseline(sess, p, index)
 		if err != nil {
 			return nil, err
 		}
@@ -651,8 +742,13 @@ func (st *Store) Diff(sess *Session) ([]FileDiff, error) {
 // Resolve accepts (stage / move baseline) or rejects (revert in the file) one hunk.
 // An empty hash applies to the whole file change.
 func (st *Store) Resolve(sess *Session, rel, hash, action string) error {
-	repo := isRepo(sess.Root)
-	base, inBase, err := st.baseline(sess, rel, repo)
+	index, err := openStaged(sess.Root)
+	if err != nil {
+		return err
+	}
+	repo := index != nil
+	base, inBase, err := st.baseline(sess, rel, index)
+	index.close()
 	if err != nil {
 		return err
 	}
@@ -718,15 +814,19 @@ func (st *Store) Resolve(sess *Session, rel, hash, action string) error {
 				_, err = git(sess.Root, "", "rm", "--cached", "--", rel)
 				return err
 			}
-			sum, err := git(sess.Root, next, "hash-object", "-w", "--stdin")
+			var sum, known, prefix string
+			var all sync.WaitGroup
+			all.Go(func() { sum, err = git(sess.Root, next, "hash-object", "-w", "--stdin") })
+			all.Go(func() { known = mustGit(sess.Root, "ls-files", "-s", "--", rel) })
+			all.Go(func() { prefix = strings.TrimSpace(mustGit(sess.Root, "rev-parse", "--show-prefix")) })
+			all.Wait()
 			if err != nil {
 				return err
 			}
 			mode := "100644"
-			if f := strings.Fields(mustGit(sess.Root, "ls-files", "-s", "--", rel)); len(f) > 0 {
+			if f := strings.Fields(known); len(f) > 0 {
 				mode = f[0]
 			}
-			prefix := strings.TrimSpace(mustGit(sess.Root, "rev-parse", "--show-prefix"))
 			_, err = git(sess.Root, "", "update-index", "--add", "--cacheinfo", mode+","+strings.TrimSpace(sum)+","+prefix+rel)
 			return err
 		}
@@ -764,10 +864,10 @@ func (s *Server) allowedRoot(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := relPath(s.project, real); err == nil {
+	if _, err := relPath(s.project(), real); err == nil {
 		return real, nil
 	}
-	for _, w := range worktrees(s.project) {
+	for _, w := range worktrees(s.project()) {
 		if r, err := filepath.EvalSymlinks(w.Path); err == nil {
 			if _, err := relPath(r, real); err == nil {
 				return real, nil
@@ -789,7 +889,7 @@ func (s *Server) worktreeOp(sid, op, path, branch string) error {
 		if !branchName.MatchString(branch) || strings.Contains(branch, "..") {
 			return errors.New("invalid branch name")
 		}
-		dir := filepath.Join(s.store.dir, "worktrees", strings.ReplaceAll(branch, "/", "-"))
+		dir := filepath.Join(s.store().dir, "worktrees", strings.ReplaceAll(branch, "/", "-"))
 		args := []string{"worktree", "add", dir, branch}
 		if _, err := git(root, "", "rev-parse", "--verify", "refs/heads/"+branch); err != nil {
 			args = []string{"worktree", "add", "-b", branch, dir}
@@ -804,11 +904,11 @@ func (s *Server) worktreeOp(sid, op, path, branch string) error {
 		if s.agents.Running(sid) {
 			return errBusy
 		}
-		return s.store.Update(sid, func(m *Meta) { m.Root = dir })
+		return s.store().Update(sid, func(m *Meta) { m.Root = dir })
 	case "remove": // no --force: git refuses to drop uncommitted work
 		for _, w := range worktrees(root) {
 			if w.Path == filepath.Clean(path) {
-				_, err := git(s.project, "", "worktree", "remove", w.Path)
+				_, err := git(s.project(), "", "worktree", "remove", w.Path)
 				return err
 			}
 		}
@@ -881,14 +981,14 @@ func (s *Server) fileRoutes(m *http.ServeMux) {
 		if id == "" {
 			return nil, errors.New("select a session first")
 		}
-		return s.store.Load(id)
+		return s.store().Load(id)
 	}
 	m.HandleFunc("GET /api/diff", api(func(r *http.Request) (any, error) {
 		sess, err := load(r.URL.Query().Get("s"))
 		if err != nil {
 			return nil, err
 		}
-		return s.store.Diff(sess)
+		return s.store().Diff(sess)
 	}))
 	m.HandleFunc("POST /api/diff/hunk", api(func(r *http.Request) (any, error) {
 		in, err := body[struct{ S, Path, Hash, Action string }](r)
@@ -906,7 +1006,7 @@ func (s *Server) fileRoutes(m *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.store.Resolve(sess, rel, in.Hash, in.Action); err != nil {
+		if err := s.store().Resolve(sess, rel, in.Hash, in.Action); err != nil {
 			return nil, err
 		}
 		s.bus.Emit(in.S, "diff", nil)
@@ -920,10 +1020,14 @@ func (s *Server) fileRoutes(m *http.ServeMux) {
 		if !isRepo(root) {
 			return map[string]any{"repo": false, "root": root}, nil
 		}
-		return map[string]any{"repo": true, "root": root,
-			"branch":    strings.TrimSpace(mustGit(root, "branch", "--show-current")),
-			"status":    mustGit(root, "status", "--porcelain"),
-			"worktrees": worktrees(root)}, nil
+		var branch, status string
+		var trees []Worktree
+		var all sync.WaitGroup
+		all.Go(func() { branch = strings.TrimSpace(mustGit(root, "branch", "--show-current")) })
+		all.Go(func() { status = mustGit(root, "status", "--porcelain") })
+		all.Go(func() { trees = worktrees(root) })
+		all.Wait()
+		return map[string]any{"repo": true, "root": root, "branch": branch, "status": status, "worktrees": trees}, nil
 	}))
 	m.HandleFunc("POST /api/git/worktree", api(func(r *http.Request) (any, error) {
 		in, err := body[struct{ S, Op, Path, Branch string }](r)

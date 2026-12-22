@@ -30,6 +30,9 @@ var secretRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(---
 var assignRe = regexp.MustCompile(`(?i)((?:api[_-]?key|secret|token|passwd|password|authorization)["']?\s*[:=]\s*(?:bearer\s+)?["']?)([A-Za-z0-9_\-+/.=]{12,})`)
 
 func redact(s string) string {
+	if r := known.r.Load(); r != nil {
+		s = r.Replace(s)
+	}
 	s = secretRe.ReplaceAllString(s, "[REDACTED]")
 	return assignRe.ReplaceAllStringFunc(s, func(m string) string {
 		p := assignRe.FindStringSubmatch(m)
@@ -615,4 +618,10 @@ func numbered(s string, offset, limit int) string {
 		return "(empty)"
 	}
 	return b.String()
+}
+
+// argsOf reads a call's arguments; broken JSON gives empty ones.
+func argsOf(c ToolCall) (a Args) {
+	json.Unmarshal([]byte(c.Function.Arguments), &a)
+	return
 }

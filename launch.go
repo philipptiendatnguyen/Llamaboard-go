@@ -25,6 +25,7 @@ type appState struct {
 	ModelDirs   []string `json:"model_dirs,omitempty"`
 	LastModel   string   `json:"last_model,omitempty"`
 	Project     string   `json:"project,omitempty"`
+	UpdateTS    int64    `json:"update_ts,omitempty"` // last look for a new release
 }
 
 func loadState(home string) (st appState) {
@@ -70,6 +71,9 @@ func (l *Launcher) Status() LaunchStatus {
 	return l.status
 }
 
+// connected reports that a server was found or started.
+func (l *Launcher) connected() bool { return l.Status().Phase == "ready" }
+
 func (l *Launcher) set(phase, msg string, f ...func(*LaunchStatus)) {
 	l.mu.Lock()
 	l.status.Phase, l.status.Message = phase, msg
@@ -104,7 +108,7 @@ func (l *Launcher) Connect(s *Server) {
 		}
 	}
 	if u := probe(context.Background(), urls, s.cfg.APIKey); u != "" {
-		if err := s.up.Set(u, s.cfg.APIKey); err != nil {
+		if err := s.eps.local().Set(u, s.cfg.APIKey); err != nil {
 			l.set("setup", err.Error())
 			return
 		}
@@ -167,7 +171,7 @@ func (l *Launcher) start(s *Server, st appState, bin string, models []GGUF, foun
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	if err := s.up.Set(url, ""); err != nil {
+	if err := s.eps.local().Set(url, ""); err != nil {
 		return err
 	}
 	model := pickModel(models, st.LastModel)
@@ -265,37 +269,37 @@ func (l *Launcher) Close() {
 func (s *Server) loadModel(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := s.up.JSON(ctx, "POST", "/models/load", map[string]string{"model": name}, &struct{}{}); err != nil {
+	if err := s.eps.local().SetLoaded(ctx, name, true); err != nil {
 		return err
 	}
-	st := loadState(s.home)
-	st.LastModel = name
-	return saveState(s.home, st)
+	return updateState(s.home, func(st *appState) { st.LastModel = name })
 }
 
 func (s *Server) launchRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/launch", api(func(r *http.Request) (any, error) {
-		return map[string]any{"status": s.launch.Status(), "desktop": s.shell != nil, "project": s.project}, nil
+		return map[string]any{"status": s.launch.Status(), "desktop": s.shell != nil, "project": s.project()}, nil
 	}))
 	m.HandleFunc("POST /api/launch", api(func(r *http.Request) (any, error) {
 		in, err := body[struct{ URL, Binary, Dir string }](r)
 		if err != nil {
 			return nil, err
 		}
-		st := loadState(s.home)
 		if in.URL != "" {
-			if err := s.up.Set(in.URL, s.cfg.APIKey); err != nil {
+			if err := s.eps.local().Set(in.URL, s.cfg.APIKey); err != nil {
 				return nil, err
 			}
-			st.Upstream = in.URL
 		}
-		if in.Binary != "" {
-			st.LlamaServer = in.Binary
-		}
-		if in.Dir != "" && !slices.Contains(st.ModelDirs, in.Dir) {
-			st.ModelDirs = append(st.ModelDirs, in.Dir)
-		}
-		if err := saveState(s.home, st); err != nil {
+		if err := updateState(s.home, func(st *appState) {
+			if in.URL != "" {
+				st.Upstream = in.URL
+			}
+			if in.Binary != "" {
+				st.LlamaServer = in.Binary
+			}
+			if in.Dir != "" && !slices.Contains(st.ModelDirs, in.Dir) {
+				st.ModelDirs = append(st.ModelDirs, in.Dir)
+			}
+		}); err != nil {
 			return nil, err
 		}
 		go s.launch.Connect(s)

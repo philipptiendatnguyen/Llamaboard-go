@@ -4,118 +4,122 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#000000">
-<meta name="color-scheme" content="dark">
 <title>Llamaboard-go</title>
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
 </head>
 <body>
-<header id="strip" aria-label="Telemetry">
-  <button id="tg-left" class="ic" aria-label="Toggle sessions and files (Ctrl+B)"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM6 3v10"/></svg></button>
-  <div id="tele" aria-live="off">
-    <span id="t-dot" class="dot"></span><span id="t-launch" class="muted ell"></span><button id="t-model" class="txt" title="Model">—</button>
-    <span><i>slot</i><b id="t-slot">—</b></span>
-    <span><i>prompt</i><b id="t-ptps">—</b></span>
-    <span><i>gen</i><b id="t-gtps">—</b></span>
-    <span><i>cache</i><b id="t-cache">—</b></span>
-    <span><i>spec</i><b id="t-spec">—</b></span>
-    <span><i>ctx</i><b id="t-ctx">—</b></span>
-    <span><i>ram</i><b id="t-ram">—</b></span>
-  </div>
-  <button id="tg-right" class="ic" aria-label="Toggle inspector (Ctrl+Shift+B)"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM10 3v10"/></svg></button>
+<header id="strip">
+  <button id="tg-left" class="ic" title="Chats and files (Ctrl+B)" aria-label="Toggle chats and files"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM6 3v10"/></svg></button>
+  <button id="title" class="bare ell" title="Rename, tag or pin this chat">New chat</button>
+  <span class="grow"></span>
+  <button id="conn" class="chip" title="Model server" aria-live="polite"><i class="dot"></i><span class="ell">Connecting…</span></button>
+  <button id="btn-palette" class="ic" title="Go to anything (Ctrl+K)" aria-label="Command palette"><svg viewBox="0 0 16 16"><path d="M11 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM10 10l3.5 3.5"/></svg></button>
+  <button id="btn-lab" class="ic" title="Compare and benchmark" aria-label="Compare and benchmark"><svg viewBox="0 0 16 16"><path d="M2.5 13.5h11M4 11V8M8 11V3M12 11V6"/></svg></button>
+  <button id="btn-settings" class="ic" title="Settings (Ctrl+,)" aria-label="Settings"><svg viewBox="0 0 16 16"><path d="M2 4.5h6M12 4.5h2M2 11.5h2M8 11.5h6M12 4.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 11.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg></button>
+  <button id="tg-right" class="ic" title="Inspector (Ctrl+Shift+B)" aria-label="Toggle inspector"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM10 3v10"/></svg></button>
 </header>
 
 <main id="layout">
-  <aside id="left" aria-label="Sessions and files">
-    <nav class="tabs" data-group="left">
-      <button data-tab="sessions" class="on">Sessions</button><button data-tab="files">Files</button>
-    </nav>
-    <section data-pane="sessions" class="scroll">
-      <div class="row pad"><button id="new" class="grow">New session</button><button id="import">Import</button></div>
-      <input id="filter" class="pad-x" placeholder="Filter" aria-label="Filter sessions">
-      <ul id="sessions" class="list"></ul>
+  <aside id="left" aria-label="Chats and files">
+    <nav class="tabs" data-group="left" role="tablist"><button data-tab="sessions" role="tab" aria-selected="true">Chats</button><button data-tab="files" role="tab" aria-selected="false">Files</button></nav>
+    <section data-pane="sessions" class="col">
+      <div class="row pad"><button id="new" class="grow" title="Ctrl+N">New chat</button></div>
+      <input id="filter" class="pad-x" type="search" placeholder="Search chats" aria-label="Search chats">
+      <ul id="sessions" class="list scroll grow"></ul>
+      <div class="row pad"><button id="btn-archive" class="bare grow">Archived chats</button><button id="import" class="bare">Import</button></div>
     </section>
-    <section data-pane="files" class="scroll" hidden><div class="row pad"><button id="open-folder" class="grow" hidden>Open folder</button></div><ul id="tree" class="list"></ul></section>
+    <section data-pane="files" class="col" hidden>
+      <div class="row pad" hidden><button id="open-folder" class="grow">Open folder</button></div>
+      <ul id="tree" class="list scroll grow"></ul>
+    </section>
   </aside>
-  <div class="split" data-split="left" role="separator" aria-orientation="vertical" tabindex="0"></div>
+  <div class="split" data-split="left" role="separator" aria-orientation="vertical" aria-label="Resize the left side" tabindex="0"></div>
 
   <div id="center">
-    <div id="bar" class="row">
-      <span id="title" class="grow ell">No session</span>
-      <label class="chk"><input type="checkbox" id="agent" checked> agent</label>
-      <label class="chk"><input type="checkbox" id="think" checked> thinking</label>
-      <select id="mode" aria-label="Permission mode"><option>plan</option><option selected>ask</option><option>auto</option><option>restricted</option></select>
-      <button id="btn-engine">Engine</button>
-    </div>
-    <section id="setup" class="pad" aria-label="Server setup" hidden>
+    <section id="setup" aria-label="Server setup" hidden>
       <strong>Connect a model server</strong>
       <p id="setup-msg" class="muted"></p>
       <div class="row wrap"><button id="pick-bin" type="button" hidden>Pick llama-server</button><button id="pick-dir" type="button" hidden>Pick models folder</button><button id="setup-retry" type="button">Retry</button><button id="get-llama" type="button">Get llama.cpp</button></div>
-      <form id="setup-form" class="row"><input id="setup-url" class="grow mono" placeholder="http://127.0.0.1:8080" aria-label="Server URL" required><button>Connect URL</button></form>
+      <form id="setup-form" class="row"><input id="setup-url" class="grow mono" placeholder="http://127.0.0.1:8080" aria-label="Server URL" required><button>Connect</button></form>
     </section>
-    <div id="chat" class="scroll" role="log"></div>
-    <div id="lanes"></div>
-    <div id="prompts"></div>
-    <form id="composer">
-      <div id="menu" role="listbox" hidden></div>
-      <div id="attach"></div>
-      <textarea id="input" rows="1" placeholder="Message, or / for commands" aria-label="Message"></textarea>
-      <div id="preview" class="md" hidden></div>
-      <div class="row">
-        <label class="btn">Attach<input type="file" id="file" multiple hidden></label>
-        <button type="button" id="tg-preview">Preview</button>
-        <span id="branchnote" class="grow muted ell"></span>
-        <button type="button" id="stop" hidden>Stop (Esc)</button>
-        <button type="submit" id="send" class="primary">Send</button>
+    <div id="chat" class="scroll" role="log" aria-label="Conversation"><div id="log"></div></div>
+    <div id="foot">
+      <button id="jump" type="button" tabindex="-1">Jump to latest</button>
+      <div id="lanes"></div>
+      <div id="prompts"></div>
+      <section id="card" aria-label="Numbers for this chat">
+        <div class="row">
+          <div id="depth" class="seg" role="radiogroup" aria-label="Shared memory"><span class="thumb"></span></div>
+          <span id="saved" class="grow muted ell"></span>
+          <button id="fold" type="button" class="ic" aria-controls="cells" aria-label="Show numbers"><svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button>
+        </div>
+        <dl id="cells">
+          <div><dt>Cost</dt><dd id="c-cost">$0</dd><dd id="c-cost2"></dd></div>
+          <div><dt>Tokens</dt><dd id="c-tok">0</dd><dd id="c-tok2"></dd></div>
+          <div><dt>Context</dt><dd id="c-ctx">—</dd><dd id="c-ctx2"></dd><dd class="bar" id="c-bar"><i></i></dd></div>
+          <div><dt>Time</dt><dd id="c-time">0s</dd><dd id="c-time2"></dd></div>
+          <div><dt>Speed</dt><dd id="c-tps">—</dd><dd id="c-tps2"></dd></div>
+          <div><dt>First token</dt><dd id="c-ttft">—</dd><dd id="c-ttft2"></dd></div>
+        </dl>
+      </section>
+      <form id="composer">
+        <div id="menu" role="listbox" aria-label="Commands" hidden></div>
+        <div id="attach"></div>
+        <textarea id="input" rows="1" placeholder="Message, or / for commands" aria-label="Message"></textarea>
+        <div id="preview" class="md" hidden></div>
+        <div class="row">
+          <button type="button" id="btn-attach" class="ic" title="Attach files" aria-label="Attach files"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg></button>
+          <input type="file" id="file" multiple hidden>
+          <button type="button" id="tg-preview" class="ic" title="Preview the Markdown" aria-label="Preview the Markdown" aria-pressed="false"><svg viewBox="0 0 16 16"><path d="M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8zM10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg></button>
+          <select id="mode" title="What the model may do" aria-label="What the model may do"><option value="chat">Chat only</option><option value="plan">Plan, read only</option><option value="ask">Ask before changes</option><option value="auto">Act on its own</option><option value="restricted">Allowed list only</option></select>
+          <span id="branchnote" class="grow muted ell"></span>
+          <span id="est" class="muted"></span>
+          <button type="button" id="stop" class="round" title="Stop (Esc)" aria-label="Stop" hidden><svg viewBox="0 0 16 16"><path d="M4.5 4.5h7v7h-7z"/></svg></button>
+          <button type="submit" id="send" class="round primary" title="Send (Enter)" aria-label="Send"><svg viewBox="0 0 16 16"><path d="M8 13V3.5M4 7l4-4 4 4"/></svg></button>
+        </div>
+      </form>
+      <div id="chips" class="row">
+        <button id="chip-project" class="chip"><svg viewBox="0 0 16 16"><path d="M2 4.5v8h12v-7H7.5L6 3.5H2z"/></svg><span class="ell"></span></button>
+        <button id="chip-server" class="chip"><i class="dot"></i><span class="ell">Local</span></button>
+        <button id="chip-branch" class="chip" hidden><svg viewBox="0 0 16 16"><path d="M5.5 4a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zM5.5 12a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zM13.5 5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zM4 5.5v5M12 6.5C12 10 4 8 4 10.5"/></svg><span class="ell"></span></button>
+        <span class="grow"></span>
+        <button id="pill" class="chip" title="Model and effort (Ctrl+Shift+M)" aria-haspopup="menu" aria-expanded="false"></button>
+        <button id="ultra" class="switch" role="switch" aria-checked="false" aria-label="Ultracode"></button>
       </div>
-    </form>
-    <div id="termwrap" hidden>
-      <div class="row pad-x"><span class="grow muted">Terminal</span><button id="term-clear">Clear</button><button id="term-kill" hidden>Kill</button></div>
-      <pre id="term" class="scroll"></pre>
-      <form id="termform" class="row"><span class="muted">$</span><input id="termcmd" class="grow mono" aria-label="Shell command" autocomplete="off" spellcheck="false"></form>
     </div>
+    <section id="dock" aria-label="Terminal and requests" hidden>
+      <nav class="tabs" data-group="dock" role="tablist"><button data-tab="term" role="tab" aria-selected="true">Terminal</button><button data-tab="wire" role="tab" aria-selected="false">Requests</button><span class="grow"></span><button id="term-kill" hidden>Stop command</button><button id="dock-clear">Clear</button><button id="dock-close" class="ic" aria-label="Close this panel"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></nav>
+      <section data-pane="term" class="col">
+        <pre id="term" class="scroll grow"></pre>
+        <form id="termform" class="row"><span class="muted">$</span><input id="termcmd" class="grow mono" aria-label="Shell command" autocomplete="off" spellcheck="false"></form>
+      </section>
+      <section data-pane="wire" id="wire" hidden><ul id="wire-list" class="list scroll"></ul><div id="wire-body" class="scroll"></div></section>
+    </section>
   </div>
 
-  <div class="split" data-split="right" role="separator" aria-orientation="vertical" tabindex="0"></div>
-  <aside id="right" aria-label="Diff and inspector">
-    <nav class="tabs" data-group="right">
-      <button data-tab="diff" class="on">Diff</button><button data-tab="todo">Todo</button><button data-tab="context">Context</button><button data-tab="engine">Engine</button><button data-tab="info">Info</button>
-    </nav>
-    <section data-pane="diff" class="scroll">
+  <div class="split" data-split="right" role="separator" aria-orientation="vertical" aria-label="Resize the right side" tabindex="0"></div>
+  <aside id="right" aria-label="Inspector">
+    <nav class="tabs" data-group="right" role="tablist"><button data-tab="monitor" role="tab" aria-selected="true">Monitor</button><button data-tab="diff" role="tab" aria-selected="false">Changes</button><button data-tab="plan" role="tab" aria-selected="false">Plan</button><button data-tab="memory" role="tab" aria-selected="false">Memory</button><button data-tab="engine" role="tab" aria-selected="false">Engine</button></nav>
+    <section data-pane="monitor" class="scroll pad" id="monitor"></section>
+    <section data-pane="diff" class="scroll" hidden>
       <div class="row pad"><span id="diffsum" class="grow muted">No changes</span><button id="diffmode">Side by side</button><button id="diffrefresh">Refresh</button></div>
       <div id="diff"></div>
     </section>
-    <section data-pane="todo" class="scroll" hidden><ul id="todos" class="list"></ul></section>
-    <section data-pane="context" class="scroll pad" hidden>
-      <div id="ctxbar"></div><ul id="ctxlist" class="list"></ul>
-      <button id="compact">Compact history</button>
-    </section>
-    <section data-pane="engine" class="scroll pad" hidden>
-      <h3>Sampling</h3>
-      <div id="sampling" class="grid"></div>
-      <label>Stop sequences (one per line)<textarea id="stopseq" rows="2" class="mono"></textarea></label>
-      <label>GBNF grammar<textarea id="grammar" rows="3" class="mono" spellcheck="false"></textarea></label>
-      <label>JSON Schema<textarea id="schema" rows="3" class="mono" spellcheck="false"></textarea></label>
-      <p id="schema-err" class="err"></p>
-      <h3>System prompt</h3>
-      <div class="row"><select id="promptlib" class="grow" aria-label="Prompt library"></select><button id="prompt-save">Save</button><button id="prompt-del">Delete</button></div>
-      <textarea id="system" rows="4"></textarea>
-      <h3>Server</h3>
-      <div id="servers"></div>
-      <h3>Utility lab</h3>
-      <div class="row"><select id="lab-op" aria-label="Operation"><option value="tokenize">tokenize</option><option value="detokenize">detokenize</option><option value="apply-template">apply template</option><option value="infill">infill (FIM)</option><option value="v1/embeddings">embeddings</option><option value="rerank">rerank</option></select><button id="lab-run" class="grow">Run</button></div>
-      <textarea id="lab-a" rows="3" class="mono" aria-label="Input"></textarea>
-      <textarea id="lab-b" rows="2" class="mono" aria-label="Second input" hidden></textarea>
-      <pre id="lab-out"></pre>
-    </section>
-    <section data-pane="info" class="scroll pad" hidden><div id="info"></div></section>
+    <section data-pane="plan" class="scroll" hidden><ul id="todos" class="list todos"></ul></section>
+    <section data-pane="memory" class="scroll pad" id="memory" hidden></section>
+    <section data-pane="engine" class="scroll pad" id="engine" hidden></section>
   </aside>
 </main>
 
-<dialog id="palette"><input id="pal-q" placeholder="Command, session, or model" aria-label="Command palette" autocomplete="off"><ul id="pal-list" class="list" role="listbox"></ul></dialog>
-<dialog id="modal"><div id="modal-body"></div><div class="row end"><button id="modal-close">Close (Esc)</button></div></dialog>
-<div id="toast" role="status"></div>
+<div id="picker" hidden></div>
+<div id="drop" hidden><span>Drop files to attach them</span></div>
+<dialog id="palette" aria-label="Command palette"><input id="pal-q" placeholder="Chat, model, preset, theme or command" aria-label="Search" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="pal-list"><ul id="pal-list" class="list" role="listbox"></ul></dialog>
+<dialog id="modal"><div id="modal-body"></div><div class="row end"><button id="modal-close">Close</button></div></dialog>
+<dialog id="ask"><div id="ask-body"></div></dialog>
+<div id="toast" role="status" popover="manual"></div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

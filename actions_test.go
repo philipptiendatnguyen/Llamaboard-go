@@ -52,7 +52,7 @@ func TestCompleteRecordsStats(t *testing.T) {
 	s, err := newServer("127.0.0.1:0", "test-token-0123456789", srv.URL, t.TempDir())
 	must(t, err)
 	var text strings.Builder
-	m, err := s.agents.complete(context.Background(), nil, nil, nil, func(d, _ string) { text.WriteString(d) })
+	m, err := s.agents.complete(context.Background(), request{up: s.up(), info: ServerInfo{Kind: kindLlama}, onDelta: func(d, _ string) { text.WriteString(d) }})
 	must(t, err)
 	st := m.Stats
 	if st == nil || st.CacheN != 30 || st.PromptN != 10 || st.GenN != 2 || st.GenPS != 4.5 || st.TTFTMs < 1 || text.String() != "hi" {
@@ -79,17 +79,17 @@ func TestFailedContinueKeepsTheReply(t *testing.T) {
 	defer srv.Close()
 	s, err := newServer("127.0.0.1:0", "test-token-0123456789", srv.URL, t.TempDir())
 	must(t, err)
-	sess, err := s.store.create(Meta{})
+	sess, err := s.store().create(Meta{})
 	must(t, err)
 	for _, m := range []*Msg{{ID: "u1", Role: "user", Content: "q"}, {ID: "a1", Parent: "u1", Role: "assistant", Content: "half"}} {
-		must(t, s.store.append(sess.ID, rec{T: "msg", Msg: m}))
+		must(t, s.store().append(sess.ID, rec{T: "msg", Msg: m}))
 	}
-	sess, err = s.store.Load(sess.ID)
+	sess, err = s.store().Load(sess.ID)
 	must(t, err)
 	if s.agents.extend(context.Background(), sess.ID, sess, sess.find("a1"), SendReq{}) == nil {
 		t.Fatal("expected the server error")
 	}
-	got, err := s.store.Load(sess.ID)
+	got, err := s.store().Load(sess.ID)
 	must(t, err)
 	if got.Head != "a1" || len(got.Msgs) != 2 {
 		t.Fatal(got.Head, len(got.Msgs))

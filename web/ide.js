@@ -1,73 +1,86 @@
-// File tree, hunk review, terminal, todos, context budget.
-import { $, el, state, api, toast, guard, modal, showTab } from './app.js';
+// The project: its files, the changes of this chat hunk by hunk, the terminal, and the folder and branch below the message box.
+import { $, el, text, state, sid, api, toast, guard, modal, on, later } from './core.js';
+import { shown, showTab, toggleRail } from './layout.js';
+import { worktrees } from './commands.js';
 
-const sid = () => state.sess?.id || '';
 const q = extra => new URLSearchParams({ s: sid(), ...extra });
 
-const open = new Set(['.']);
+// ---- files ----
+
+const open = new Set();
+let asked = 0;
+
+function row(e, depth) {
+  const li = el('li', { tabIndex: 0, title: e.path, 'data-path': e.path, 'aria-expanded': e.dir ? String(open.has(e.path)) : undefined,
+    onclick: guard(() => e.dir ? toggle(e.path) : view(e.path)), onkeydown: k => { if (k.key === 'Enter') li.click(); } },
+  el('span', {}, (e.dir ? (open.has(e.path) ? '− ' : '+ ') : '   ') + e.name));
+  li.style.paddingLeft = 8 + depth * 12 + 'px';
+  return li;
+}
+
 async function level(path, depth) {
   const entries = await api('/api/tree?' + q({ path }));
   entries.sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name));
-  const out = [];
-  for (const e of entries) {
-    const li = el('li', { tabIndex: 0, onclick: guard(() => e.dir ? toggle(e.path) : view(e.path)), onkeydown: k => { if (k.key === 'Enter') li.click(); } },
-      el('span', {}, (e.dir ? (open.has(e.path) ? '− ' : '+ ') : '  ') + e.name));
-    li.style.paddingLeft = 8 + depth * 12 + 'px';
-    out.push(li);
-    if (e.dir && open.has(e.path)) out.push(...await level(e.path, depth + 1));
-  }
-  return out;
+  const below = await Promise.all(entries.map(e => e.dir && open.has(e.path)
+    ? level(e.path, depth + 1).catch(err => { open.delete(e.path); toast(err); return []; }) : [])); // a folder nobody may read must not block the others
+  return entries.flatMap((e, i) => [row(e, depth), ...below[i]]);
 }
 
 function toggle(path) {
-  open.has(path) ? open.delete(path) : open.add(path);
+  if (!open.delete(path)) open.add(path);
   return loadTree();
 }
 
-export const loadTree = guard(async () => { $('tree').replaceChildren(...await level('.', 0)); });
+const loadTree = guard(async () => {
+  if (!shown('tree')) return;
+  const mine = ++asked, rows = await level('.', 0);
+  if (mine !== asked) return; // a newer one is on its way
+  const here = document.activeElement?.closest?.('#tree li')?.dataset.path;
+  $('tree').replaceChildren(...rows.length ? rows : [el('li', { class: 'muted' }, 'This folder is empty')]);
+  if (here) rows.find(n => n.dataset.path === here)?.focus();
+});
 
 async function view(path) {
   const f = await api('/api/file?' + q({ path }));
-  modal(el('h3', {}, f.path), el('pre', {}, f.text.length > 200000 ? f.text.slice(0, 200000) + '\n… truncated' : f.text));
+  modal(el('h3', {}, f.path), el('pre', {}, f.text.length > 200000 ? f.text.slice(0, 200000) + '\n[The rest is not shown.]' : f.text));
 }
 
-let side = false;
-let diffs = [];
-let cur = 0;
-let loading = 0;
+// ---- changes ----
 
-export const loadDiff = guard(async () => {
-  if (!sid()) { diffs = []; return renderDiff(); }
-  const n = ++loading;
-  const d = await api('/api/diff?' + q());
-  if (n !== loading) return; // a newer refresh is on its way
-  diffs = d;
+let side = false, diffs = [], cur = -1, loading = 0;
+
+const loadDiff = guard(async () => {
+  if (!shown('diff')) return;
+  const mine = ++loading, found = sid() ? await api('/api/diff?' + q()) : [];
+  if (mine !== loading) return;
+  diffs = found;
   renderDiff();
 });
 
-const resolve = (path, hash, action) => guard(async () => {
-  await api('/api/diff/hunk', { s: sid(), path, hash, action });
-  await loadDiff();
+const settle = (path, hash, action) => guard(async e => {
+  const part = e.currentTarget.closest(hash ? '.hunk' : '.file'); // git takes a moment
+  part.classList.add('busy');
+  try {
+    await api('/api/diff/hunk', { s: sid(), path, hash, action });
+    await loadDiff();
+  } finally { part.classList.remove('busy'); }
 });
 
-const buttons = (path, hash) => [el('button', { 'data-act': 'accept', onclick: resolve(path, hash, 'accept') }, 'Accept'),
-  el('button', { 'data-act': 'reject', onclick: resolve(path, hash, 'reject') }, 'Reject')];
+const buttons = (path, hash) => [el('button', { 'data-act': 'accept', onclick: settle(path, hash, 'accept') }, 'Accept'),
+  el('button', { 'data-act': 'reject', onclick: settle(path, hash, 'reject') }, 'Reject')];
 
-function rows(h) {
+function lines(h) {
   let a = h.old_start + 1, b = h.new_start + 1;
   const list = h.lines.map(l => ({ k: l[0], t: l.slice(1).replace(/\n$/, '') }));
-  const num = n => el('i', {}, n ?? '');
-  const txt = (t, c) => el('span', { class: c }, t);
-  if (!side) {
-    return list.map(r => el('div', { class: 'dl' + (r.k === '+' ? ' add' : r.k === '-' ? ' del' : '') },
-      num(r.k === '+' ? null : a++), num(r.k === '-' ? null : b++), txt(r.t)));
-  }
+  const num = n => el('i', {}, n ?? ''), txt = (t, c) => el('span', { class: c }, t);
+  if (!side) return list.map(r => el('div', { class: 'dl' + (r.k === '+' ? ' add' : r.k === '-' ? ' del' : '') }, num(r.k === '+' ? null : a++), num(r.k === '-' ? null : b++), txt(r.t)));
   const out = [];
   for (let i = 0; i < list.length;) {
     if (list[i].k === ' ') { out.push(el('div', { class: 'dl' }, num(a++), txt(list[i].t), num(b++), txt(list[i].t))); i++; continue; }
     const dels = [], adds = [];
     while (list[i]?.k === '-') dels.push(list[i++].t);
     while (list[i]?.k === '+') adds.push(list[i++].t);
+    if (!dels.length && !adds.length) { i++; continue; } // "\ No newline at end of file"
     for (let j = 0; j < Math.max(dels.length, adds.length); j++) {
       const l = dels[j], r = adds[j];
       out.push(el('div', { class: 'dl' }, num(l === undefined ? null : a++), txt(l ?? '', l === undefined ? '' : 'del'), num(r === undefined ? null : b++), txt(r ?? '', r === undefined ? '' : 'add')));
@@ -77,92 +90,108 @@ function rows(h) {
 }
 
 function renderDiff() {
-  let budget = 3000; // cap rendered lines; the rest stays one click away
-  let add = 0, del = 0;
-  const files = diffs.map(f => {
-    const hs = f.hunks || [];
-    for (const h of hs) for (const l of h.lines) { if (l[0] === '+') add++; else if (l[0] === '-') del++; }
+  let budget = 3000, add = 0, del = 0; // lines drawn at once
+  $('diff').replaceChildren(...diffs.map(f => {
+    const hunks = f.hunks || [];
+    for (const h of hunks) for (const l of h.lines) { if (l[0] === '+') add++; else if (l[0] === '-') del++; }
     return el('div', { class: 'file' },
-      el('header', {}, el('span', { class: 'grow ell mono', title: f.path }, f.path), f.note && el('span', { class: 'muted' }, f.note), ...(f.path === '…' ? [] : buttons(f.path, ''))),
-      ...hs.map(h => {
+      el('header', {}, el('span', { class: 'grow ell mono', title: f.path }, f.path), f.note && el('span', { class: 'muted' }, f.note), f.path === '…' ? '' : buttons(f.path, '')),
+      hunks.map(h => {
         budget -= h.lines.length;
-        const head = el('div', { class: 'row' }, el('span', { class: 'grow' }, `@@ -${h.old_start + 1},${h.old_lines} +${h.new_start + 1},${h.new_lines}`), ...buttons(f.path, h.hash));
-        return el('div', { class: 'hunk' }, head, ...(budget < 0 ? [el('p', { class: 'muted pad-x' }, `${h.lines.length} lines hidden`)] : rows(h)));
+        const head = el('div', { class: 'row' }, el('span', { class: 'grow' }, `@@ -${h.old_start + 1},${h.old_lines} +${h.new_start + 1},${h.new_lines}`), buttons(f.path, h.hash));
+        return el('div', { class: 'hunk' }, head, budget < 0 ? el('p', { class: 'muted pad-x' }, `${h.lines.length} lines are not shown`) : lines(h));
       }));
-  });
-  $('diff').replaceChildren(...files);
+  }));
   $('diff').classList.toggle('side', side);
-  $('diffsum').textContent = diffs.length ? `${diffs.length} files  +${add} −${del}` : 'No changes';
-  cur = Math.min(cur, Math.max(0, $('diff').querySelectorAll('.hunk').length - 1));
+  $('diffsum').textContent = diffs.length ? `${diffs.length} file${diffs.length === 1 ? '' : 's'}, +${add} −${del}` : 'No changes in this chat';
+  if (cur >= 0) mark(cur); // after "accept" the next one takes its place
 }
 
-export function diffStep(d) {
-  const hs = $('diff').querySelectorAll('.hunk');
-  if (!hs.length) return;
-  showPane();
-  cur = (cur + d + hs.length) % hs.length;
-  hs.forEach((h, i) => h.classList.toggle('cur', i === cur));
-  hs[cur].scrollIntoView({ block: 'nearest' });
+function mark(at) {
+  const all = $('diff').querySelectorAll('.hunk');
+  cur = Math.min(at, all.length - 1);
+  all.forEach((h, i) => h.classList.toggle('cur', i === cur));
+  all[cur]?.scrollIntoView({ block: 'nearest' });
 }
 
-function showPane() {
-  if (!$('diff').parentElement.hidden) return;
-  showTab('right', 'diff');
+// hunkKey handles the review keys and tells whether it did.
+export function hunkKey(key) {
+  if (!shown('diff')) return false;
+  const n = $('diff').querySelectorAll('.hunk').length, step = { j: 1, k: -1 }[key], act = { a: 'accept', x: 'reject' }[key];
+  if (step && n) mark(cur < 0 ? (step > 0 ? 0 : n - 1) : (cur + step + n) % n);
+  else if (act) $('diff').querySelector(`.hunk.cur [data-act=${act}]`)?.click();
+  return !!step || !!act;
 }
 
-export function renderTodos(todos) {
-  $('todos').replaceChildren(...(todos.length ? todos.map(t => el('li', { class: t.status === 'completed' || t.status === 'done' ? 'done' : t.status },
-    el('span', { class: 'box' }), el('span', {}, t.text))) : [el('li', { class: 'muted' }, 'No todos')]));
-}
+export const onDiff = later(() => { loadDiff(); loadTree(); loadBranch(); }, 150); // a run can change many files in a row
+
+// ---- terminal ----
 
 const TERM_MAX = 60000;
-export function onTerm(text) {
-  const t = $('term');
-  const bottom = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
-  t.append(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''));
-  while (t.textContent.length > TERM_MAX && t.childNodes.length > 1) t.firstChild.remove(); // ring buffer
-  if (bottom) t.scrollTop = t.scrollHeight;
+let size = 0, proc = '';
+const ended = new Set(); // a short command can end before its number is known here
+const showKill = () => { $('term-kill').hidden = !proc || ended.has(proc); };
+
+export function onTerm(said) {
+  const t = $('term'), low = t.scrollHeight - t.scrollTop - t.clientHeight < 40, clean = said.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  t.append(clean);
+  size += clean.length;
+  while (size > TERM_MAX && t.childNodes.length > 1) { size -= t.firstChild.length; t.firstChild.remove(); }
+  if (low) t.scrollTop = t.scrollHeight;
+  const last = said.match(/^\n\[(\S+) /);
+  if (last) { ended.add(last[1]); showKill(); }
 }
 
-export function onTool({ name }) {
-  if (name === 'shell') $('termwrap').hidden = false;
-}
-
-export const loadContext = guard(async () => {
-  if (!sid()) return;
-  const c = await api(`/api/sessions/${sid()}/context`);
-  const used = c.parts.reduce((n, p) => n + p.tokens, 0);
-  $('ctxbar').replaceChildren(...c.parts.map((p, i) => {
-    const s = el('span', { class: 'p' + i, title: `${p.name}: ${p.tokens}` });
-    s.style.width = Math.min(100, 100 * p.tokens / c.n_ctx) + '%';
-    return s;
-  }));
-  const row = (cls, name, n) => el('li', {}, el('i', { class: cls }), el('span', {}, name), el('b', {}, n));
-  $('ctxlist').replaceChildren(...c.parts.map((p, i) => row('p' + i, p.name, p.tokens)), row('', 'used', used), row('', 'free', Math.max(0, c.n_ctx - used)), row('', 'window', c.n_ctx));
+const run = guard(async e => {
+  e.preventDefault();
+  const cmd = $('termcmd').value.trim();
+  if (!cmd) return;
+  $('termcmd').value = '';
+  onTerm(`$ ${cmd}\n`);
+  proc = (await api('/api/term', { s: sid(), cmd })).id;
+  showKill();
 });
 
+const kill = guard(async () => { if (proc) await api('/api/term/kill', { id: proc }); });
+
+export function clearTerm() { $('term').replaceChildren(); size = 0; }
+
+// ---- folder and branch ----
+
+const loadBranch = later(async () => {
+  const id = sid(), chip = $('chip-branch');
+  let g = {};
+  try { g = await api('/api/git?' + q()); } catch { /* no git here, so there is no chip */ }
+  if (id !== sid()) return;
+  chip.hidden = !g.repo;
+  text(chip.lastChild, g.branch || 'no branch');
+  chip.title = `Branch ${g.branch || '(none)'}. Click for worktrees`;
+}, 200);
+
+function showProject() {
+  const root = state.sess?.root || state.info.project || '';
+  text($('chip-project').lastChild, root.split(/[\\/]/).filter(Boolean).pop() || root);
+  $('chip-project').title = root + (state.info.desktop ? '\nClick to open another folder' : '');
+}
+
+export async function openProject() {
+  if (!state.info.desktop) { toggleRail('left', true); return showTab('left', 'files'); }
+  if (!(await api('/api/pick', { kind: 'project' })).path) return; // the dialog was cancelled
+  localStorage.removeItem('session');
+  location.reload();
+}
+
 export function initIDE() {
-  let termProc = null;
   $('diffmode').onclick = () => { side = !side; $('diffmode').textContent = side ? 'Unified' : 'Side by side'; renderDiff(); };
-  $('diffrefresh').onclick = () => loadDiff();
-  $('compact').onclick = guard(async () => { if (sid()) await api(`/api/sessions/${sid()}/compact`, {}); });
-  $('termform').onsubmit = guard(async e => {
-    e.preventDefault();
-    const cmd = $('termcmd').value.trim();
-    if (!cmd) return;
-    $('termcmd').value = '';
-    onTerm(`$ ${cmd}\n`);
-    termProc = (await api('/api/term', { s: sid(), cmd })).id;
-    $('term-kill').hidden = false;
-  });
-  $('term-kill').onclick = guard(async () => { if (termProc) await api('/api/term/kill', { id: termProc }); $('term-kill').hidden = true; });
-  $('term-clear').onclick = () => $('term').replaceChildren();
-  addEventListener('keydown', e => {
-    const hunk = $('diff').querySelector('.hunk.cur');
-    const act = { a: 'accept', x: 'reject' }[e.key];
-    if (hunk && act && !e.ctrlKey && !e.metaKey && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) && !document.querySelector('dialog[open]')) {
-      hunk.querySelector(`[data-act="${act}"]`).click();
-      toast(act === 'accept' ? 'Hunk accepted' : 'Hunk rejected');
-    }
-  });
+  $('diffrefresh').onclick = loadDiff;
+  $('termform').onsubmit = run;
+  $('term-kill').onclick = kill;
+  $('chip-project').onclick = guard(openProject);
+  $('open-folder').onclick = guard(openProject);
+  $('chip-branch').onclick = guard(worktrees);
+  on('tab', name => { if (name === 'diff') loadDiff(); if (name === 'files') loadTree(); });
+  on('session', () => { cur = -1; showProject(); onDiff(); });
+  on('status', is => { if (!is) onDiff(); });
+  on('wake', loadBranch);
+  on('server', () => { showProject(); $('open-folder').parentElement.hidden = !state.info.desktop; });
 }
