@@ -65,8 +65,14 @@ export const bytes = n => n === null || n === undefined ? '—' : n < 1024 ** 2 
 export function gist(json) {
   let a;
   try { a = JSON.parse(json); } catch { return json; }
-  const key = ['path', 'command', 'pattern', 'url', 'question', 'note', 'name', 'description', 'prompt', 'id'].find(k => a?.[k] && typeof a[k] === 'string');
+  const key = ['path', 'command', 'pattern', 'url', 'query', 'question', 'note', 'description', 'title', 'args', 'name', 'prompt', 'text', 'op', 'id'].find(k => a?.[k] && typeof a[k] === 'string');
   return key ? a[key] : Array.isArray(a?.todos) ? `${a.todos.length} steps` : json;
+}
+
+// clock is a running time that does not jump about: 0:07, 12:30, 1:02:03.
+export function clock(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000)), two = v => String(v).padStart(2, '0');
+  return (s >= 3600 ? Math.floor(s / 3600) + ':' + two(Math.floor(s % 3600 / 60)) : Math.floor(s / 60)) + ':' + two(s % 60);
 }
 
 export const delay = ms => (ms < 1 ? '< 1' : Math.round(ms)) + ' ms';
@@ -77,7 +83,7 @@ export const money = v => !v ? '$0' : v < 0.01 ? '$' + v.toPrecision(2) : '$' + 
 
 // totals adds up a session: every reply counts, also those on other branches.
 export function totals(msgs) {
-  const t = { turns: 0, prompt: 0, cached: 0, gen: 0, total: 0, ms: 0, cost: 0, last: null };
+  const t = { turns: 0, prompt: 0, cached: 0, gen: 0, total: 0, ms: 0, cost: 0, last: null, speeds: [] };
   for (const m of msgs) {
     if (m.role === 'user' && !m.auto) t.turns++;
     const st = m.role === 'assistant' && m.stats;
@@ -88,9 +94,16 @@ export function totals(msgs) {
     t.ms += st.elapsed_ms;
     t.cost += st.cost || 0;
     t.last = st;
+    if (st.gen_tps > 0) t.speeds.push(st.gen_tps);
   }
   t.total = t.prompt + t.gen;
   return t;
+}
+
+// spark draws the last values as one line into a box of 100 by 20.
+export function spark(values) {
+  const v = values.slice(-40), top = Math.max(...v);
+  return v.length < 2 ? '' : v.map((y, i) => `${i ? 'L' : 'M'}${(100 * i / (v.length - 1)).toFixed(1)} ${(19 - 18 * y / top).toFixed(1)}`).join('');
 }
 
 // context says how full a model's window is and whether that is a problem yet.

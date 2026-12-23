@@ -33,6 +33,7 @@ type usageBook struct {
 		Rows   []usageRow `json:"rows"`
 	}
 	run   []usageRow // since the app started
+	fresh []usageRow // not in the file yet
 	timer *time.Timer
 }
 
@@ -67,7 +68,7 @@ func addUsage(rows []usageRow, ep Endpoint, model string, s *Stats) []usageRow {
 func (u *usageBook) add(ep Endpoint, model string, s *Stats) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.doc.Rows, u.run = addUsage(u.doc.Rows, ep, model, s), addUsage(u.run, ep, model, s)
+	u.doc.Rows, u.run, u.fresh = addUsage(u.doc.Rows, ep, model, s), addUsage(u.run, ep, model, s), addUsage(u.fresh, ep, model, s)
 	if u.timer == nil {
 		u.timer = time.AfterFunc(2*time.Second, u.flush)
 	}
@@ -86,14 +87,49 @@ func (u *usageBook) flush() {
 	}
 }
 
+// sync takes over what other processes of the app have counted.
+func (u *usageBook) sync() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if err := u.save(); err != nil {
+		logger.Error("usage totals not saved", "error", err)
+	}
+}
+
 // clear starts over after the file was moved aside.
 func (u *usageBook) clear() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.run, u.doc.Rows, u.doc.Since = nil, nil, time.Now().Unix()
+	u.run, u.fresh, u.doc.Rows, u.doc.Since = nil, nil, nil, time.Now().Unix()
 }
 
+// save adds what is new to the file. Scheduled and piped runs are processes of their own that count there too.
 func (u *usageBook) save() error { // needs the lock
+	now := u.doc
+	now.Rows = nil
+	if err := readDoc(u.path, &now); err != nil {
+		return err
+	}
+	for _, f := range u.fresh {
+		i := slices.IndexFunc(now.Rows, func(r usageRow) bool { return r.Endpoint == f.Endpoint && r.Model == f.Model })
+		if i < 0 {
+			now.Rows = append(now.Rows, f)
+			continue
+		}
+		r := &now.Rows[i]
+		r.Name, r.Last = f.Name, f.Last
+		r.Requests += f.Requests
+		r.Prompt += f.Prompt
+		r.Cached += f.Cached
+		r.Gen += f.Gen
+		r.GenSec += f.GenSec
+		r.Cost += f.Cost
+	}
+	u.doc, u.fresh = now, nil
+	return u.write()
+}
+
+func (u *usageBook) write() error { // needs the lock
 	u.doc.Schema = schema
 	b, err := json.MarshalIndent(u.doc, "", " ")
 	if err != nil {
@@ -119,7 +155,7 @@ func (s *Server) usageRoutes(m *http.ServeMux) {
 		if u.run = nil; !in.All {
 			return nil, nil
 		}
-		u.doc.Rows, u.doc.Since = nil, time.Now().Unix()
-		return nil, u.save()
+		u.doc.Rows, u.fresh, u.doc.Since = nil, nil, time.Now().Unix()
+		return nil, u.write()
 	}))
 }

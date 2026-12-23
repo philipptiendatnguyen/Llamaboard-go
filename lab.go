@@ -79,7 +79,7 @@ func (rt *Runtime) aim(c Choice, system string, params Params) (*run, error) {
 	if err != nil {
 		return nil, fmt.Errorf("no answer from %s: %w", up.ep.Name, err)
 	}
-	if info.Mode == "router" && c.Model != "" && info.Kind != kindOpenAI && find(info.Models, c.Model).ID == "" {
+	if info.Mode == "router" && c.Model != "" && !remoteKind(info.Kind) && find(info.Models, c.Model).ID == "" {
 		return nil, fmt.Errorf("%s is not on this server", shortModel(c.Model))
 	}
 	info = up.about(info, c.Model)

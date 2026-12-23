@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ type Exchange struct {
 	raw      ring
 	start    time.Time
 	hasKey   bool
+	base     *url.URL
 	ID       int               `json:"id"`
 	Session  string            `json:"session"`
 	Endpoint string            `json:"endpoint"`
@@ -49,7 +51,7 @@ type Inspector struct {
 
 func (i *Inspector) begin(q request) *Exchange {
 	base, key := q.up.get()
-	x := &Exchange{Session: q.sid, Endpoint: q.up.ep.Name, URL: base.Redacted() + "/v1/chat/completions", Model: q.model,
+	x := &Exchange{Session: q.sid, Endpoint: q.up.ep.Name, base: base, URL: base.Redacted(), Model: q.model,
 		hasKey: key != "", start: time.Now(), TS: time.Now().Unix()}
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -61,10 +63,11 @@ func (i *Inspector) begin(q request) *Exchange {
 	return x
 }
 
-func (x *Exchange) sending(body []byte) {
+func (x *Exchange) sending(path string, body []byte) {
 	text := sanitize(body)
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	x.URL = redact(at(x.base, path))
 	x.Attempts++
 	x.Request = text
 }

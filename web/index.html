@@ -12,29 +12,29 @@
 </head>
 <body>
 <header id="strip">
-  <button id="tg-left" class="ic" title="Chats and files (Ctrl+B)" aria-label="Toggle chats and files"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM6 3v10"/></svg></button>
+  <button id="tg-left" class="ic" title="Chats (Ctrl+B)" aria-label="Toggle the chats"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM6 3v10"/></svg></button>
+  <button id="back" class="ic" title="Back to the last chat (Alt+Left)" aria-label="Back" disabled><svg viewBox="0 0 16 16"><path d="M9.5 4 5.5 8l4 4"/></svg></button>
+  <button id="forward" class="ic" title="Forward (Alt+Right)" aria-label="Forward" disabled><svg viewBox="0 0 16 16"><path d="M6.5 4l4 4-4 4"/></svg></button>
   <button id="title" class="bare ell" title="Rename, tag or pin this chat">New chat</button>
+  <button id="chat-more" class="ic" title="More for this chat" aria-label="More for this chat" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01"/></svg></button>
   <span class="grow"></span>
   <button id="conn" class="chip" title="Model server" aria-live="polite"><i class="dot"></i><span class="ell">Connecting…</span></button>
   <button id="btn-palette" class="ic" title="Go to anything (Ctrl+K)" aria-label="Command palette"><svg viewBox="0 0 16 16"><path d="M11 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM10 10l3.5 3.5"/></svg></button>
-  <button id="btn-lab" class="ic" title="Compare and benchmark" aria-label="Compare and benchmark"><svg viewBox="0 0 16 16"><path d="M2.5 13.5h11M4 11V8M8 11V3M12 11V6"/></svg></button>
-  <button id="btn-settings" class="ic" title="Settings (Ctrl+,)" aria-label="Settings"><svg viewBox="0 0 16 16"><path d="M2 4.5h6M12 4.5h2M2 11.5h2M8 11.5h6M12 4.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 11.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg></button>
+  <button id="btn-export" class="ic" title="Export this chat" aria-label="Export this chat"><svg viewBox="0 0 16 16"><path d="M8 10V2.5M5 5.5l3-3 3 3M3 9.5v4h10v-4"/></svg></button>
+  <button id="btn-list" class="ic" title="Checklist above the message box" aria-label="Checklist" aria-pressed="true"><svg viewBox="0 0 16 16"><path d="M7 4h7M7 8h7M7 12h7M2 4l1 1 1.7-2M2 8l1 1 1.7-2M2 12l1 1 1.7-2"/></svg></button>
+  <button id="btn-dock" class="ic" title="Terminal (Ctrl+`)" aria-label="Terminal"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM4.5 6l2 2-2 2M8.5 10h3"/></svg></button>
   <button id="tg-right" class="ic" title="Inspector (Ctrl+Shift+B)" aria-label="Toggle inspector"><svg viewBox="0 0 16 16"><path d="M2 3h12v10H2zM10 3v10"/></svg></button>
 </header>
 
 <main id="layout">
-  <aside id="left" aria-label="Chats and files">
-    <nav class="tabs" data-group="left" role="tablist"><button data-tab="sessions" role="tab" aria-selected="true">Chats</button><button data-tab="files" role="tab" aria-selected="false">Files</button></nav>
-    <section data-pane="sessions" class="col">
-      <div class="row pad"><button id="new" class="grow" title="Ctrl+N">New chat</button></div>
-      <input id="filter" class="pad-x" type="search" placeholder="Search chats" aria-label="Search chats">
-      <ul id="sessions" class="list scroll grow"></ul>
-      <div class="row pad"><button id="btn-archive" class="bare grow">Archived chats</button><button id="import" class="bare">Import</button></div>
-    </section>
-    <section data-pane="files" class="col" hidden>
-      <div class="row pad" hidden><button id="open-folder" class="grow">Open folder</button></div>
-      <ul id="tree" class="list scroll grow"></ul>
-    </section>
+  <aside id="left" aria-label="Chats">
+    <div class="pad"><div id="kind" class="seg" role="radiogroup" aria-label="Chat or code"></div></div>
+    <div class="row pad-x"><button id="new" class="grow" title="Ctrl+N">New chat</button><button id="open-folder" class="ic" title="Open a folder" aria-label="Open a folder" hidden><svg viewBox="0 0 16 16"><path d="M2 4.5v8h12v-7H7.5L6 3.5H2zM8 7.5v3M6.5 9h3"/></svg></button></div>
+    <input id="filter" type="search" placeholder="Search chats" aria-label="Search chats">
+    <ul id="sessions" class="list scroll grow"></ul>
+    <div id="who" class="row pad"><button id="status-chip" class="chip grow" title="Model servers"><i class="dot"></i><span class="ell"></span><span class="tag"></span></button>
+      <button id="btn-lab" class="ic" title="Compare and benchmark" aria-label="Compare and benchmark"><svg viewBox="0 0 16 16"><path d="M2.5 13.5h11M4 11V8M8 11V3M12 11V6"/></svg></button>
+      <button id="btn-settings" class="ic" title="Settings (Ctrl+,)" aria-label="Settings"><svg viewBox="0 0 16 16"><path d="M2 4.5h6M12 4.5h2M2 11.5h2M8 11.5h6M12 4.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 11.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg></button></div>
   </aside>
   <div class="split" data-split="left" role="separator" aria-orientation="vertical" aria-label="Resize the left side" tabindex="0"></div>
 
@@ -48,35 +48,37 @@
     <div id="chat" class="scroll" role="log" aria-label="Conversation"><div id="log"></div></div>
     <div id="foot">
       <button id="jump" type="button" tabindex="-1">Jump to latest</button>
-      <div id="lanes"></div>
+      <button id="helpers" type="button" class="chip" hidden><i class="dot"></i><span class="ell"></span></button>
       <div id="prompts"></div>
+      <div id="queued"></div>
       <section id="card" aria-label="Numbers for this chat">
         <div class="row">
           <div id="depth" class="seg" role="radiogroup" aria-label="Shared memory"><span class="thumb"></span></div>
           <span id="saved" class="grow muted ell"></span>
+          <div id="pills" class="row"><button id="p-copy" type="button" title="Copy the last answer">Copy</button><button id="p-review" type="button" title="Have the changes reviewed">Review</button><button id="p-audit" type="button" title="Look for security problems">Audit</button><button id="p-board" type="button" title="Tasks that all agents share">Board</button><button id="p-compact" type="button" title="Summarise the older turns">Compact</button></div>
           <button id="fold" type="button" class="ic" aria-controls="cells" aria-label="Show numbers"><svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button>
         </div>
         <dl id="cells">
           <div><dt>Cost</dt><dd id="c-cost">$0</dd><dd id="c-cost2"></dd></div>
-          <div><dt>Tokens</dt><dd id="c-tok">0</dd><dd id="c-tok2"></dd></div>
-          <div><dt>Context</dt><dd id="c-ctx">—</dd><dd id="c-ctx2"></dd><dd class="bar" id="c-bar"><i></i></dd></div>
-          <div><dt>Time</dt><dd id="c-time">0s</dd><dd id="c-time2"></dd></div>
-          <div><dt>Speed</dt><dd id="c-tps">—</dd><dd id="c-tps2"></dd></div>
-          <div><dt>First token</dt><dd id="c-ttft">—</dd><dd id="c-ttft2"></dd></div>
+          <div><dt>Tokens</dt><dd id="c-tok">0</dd><dd id="c-tok2"></dd><dd class="bar" id="c-bar"><i></i></dd></div>
+          <div><dt>Agent time</dt><dd id="c-time">0s</dd><dd id="c-time2"></dd></div>
+          <div><dt>Speed</dt><dd id="c-tps">—</dd><dd id="c-tps2"></dd><dd id="c-spark"><svg viewBox="0 0 100 20" preserveAspectRatio="none" aria-hidden="true"><path/></svg></dd></div>
         </dl>
       </section>
       <form id="composer">
         <div id="menu" role="listbox" aria-label="Commands" hidden></div>
         <div id="attach"></div>
-        <textarea id="input" rows="1" placeholder="Message, or / for commands" aria-label="Message"></textarea>
+        <textarea id="input" rows="1" placeholder="Message, / for commands, @ for files" aria-label="Message"></textarea>
         <div id="preview" class="md" hidden></div>
         <div class="row">
-          <button type="button" id="btn-attach" class="ic" title="Attach files" aria-label="Attach files"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg></button>
+          <button type="button" id="btn-attach" class="ic" title="Attach or mention files" aria-label="Attach or mention files" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg></button>
           <input type="file" id="file" multiple hidden>
           <button type="button" id="tg-preview" class="ic" title="Preview the Markdown" aria-label="Preview the Markdown" aria-pressed="false"><svg viewBox="0 0 16 16"><path d="M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8zM10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg></button>
-          <select id="mode" title="What the model may do" aria-label="What the model may do"><option value="chat">Chat only</option><option value="plan">Plan, read only</option><option value="ask">Ask before changes</option><option value="auto">Act on its own</option><option value="restricted">Allowed list only</option></select>
+          <select id="mode" title="What the model may do" aria-label="What the model may do"><option value="chat">Chat only</option><option value="plan">Plan, read only</option><option value="ask">Manual, asks each time</option><option value="edits">Accept edits</option><option value="auto">Auto, asks when risky</option><option value="restricted">Allowed list only</option></select>
           <span id="branchnote" class="grow muted ell"></span>
           <span id="est" class="muted"></span>
+          <button type="button" id="voice" class="ic" title="Dictate" aria-label="Dictate" aria-pressed="false" hidden><svg viewBox="0 0 16 16"><path d="M10 4.5v3.5a2 2 0 0 1-4 0V4.5a2 2 0 0 1 4 0zM3.8 7.8a4.2 4.2 0 0 0 8.4 0M8 12v2"/></svg></button>
+          <button type="button" id="queue" hidden title="Hand it over while the model works (Ctrl+Enter)">Queue</button>
           <button type="button" id="stop" class="round" title="Stop (Esc)" aria-label="Stop" hidden><svg viewBox="0 0 16 16"><path d="M4.5 4.5h7v7h-7z"/></svg></button>
           <button type="submit" id="send" class="round primary" title="Send (Enter)" aria-label="Send"><svg viewBox="0 0 16 16"><path d="M8 13V3.5M4 7l4-4 4 4"/></svg></button>
         </div>
@@ -102,13 +104,17 @@
 
   <div class="split" data-split="right" role="separator" aria-orientation="vertical" aria-label="Resize the right side" tabindex="0"></div>
   <aside id="right" aria-label="Inspector">
-    <nav class="tabs" data-group="right" role="tablist"><button data-tab="monitor" role="tab" aria-selected="true">Monitor</button><button data-tab="diff" role="tab" aria-selected="false">Changes</button><button data-tab="plan" role="tab" aria-selected="false">Plan</button><button data-tab="memory" role="tab" aria-selected="false">Memory</button><button data-tab="engine" role="tab" aria-selected="false">Engine</button></nav>
-    <section data-pane="monitor" class="scroll pad" id="monitor"></section>
+    <nav class="tabs" data-group="right" role="tablist"><button data-tab="env" role="tab" aria-selected="true">Environment</button><button data-tab="connect" role="tab" aria-selected="false">Connectors</button><button data-tab="diff" role="tab" aria-selected="false">Changes</button><button class="extra" data-tab="files" role="tab" aria-selected="false">Files</button><button class="extra" data-tab="plan" role="tab" aria-selected="false">Plan</button><button class="extra" data-tab="memory" role="tab" aria-selected="false">Memory</button><button class="extra" data-tab="monitor" role="tab" aria-selected="false">Monitor</button><button class="extra" data-tab="engine" role="tab" aria-selected="false">Engine</button><button id="more-tabs" class="ic" title="More panels" aria-label="More panels" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button></nav>
+    <section data-pane="env" class="scroll pad" id="env"></section>
+    <section data-pane="connect" class="scroll pad" id="connect" hidden></section>
+    <section data-pane="files" class="col" hidden><ul id="tree" class="list scroll grow"></ul></section>
+    <section data-pane="monitor" class="scroll pad" id="monitor" hidden></section>
     <section data-pane="diff" class="scroll" hidden>
+      <div id="repos" class="pad"></div>
       <div class="row pad"><span id="diffsum" class="grow muted">No changes</span><button id="diffmode">Side by side</button><button id="diffrefresh">Refresh</button></div>
       <div id="diff"></div>
     </section>
-    <section data-pane="plan" class="scroll" hidden><ul id="todos" class="list todos"></ul></section>
+    <section data-pane="plan" class="scroll" hidden><h3 class="pad">Checklist</h3><ul id="todos" class="list todos"></ul><h3 class="pad">Plan</h3><div id="planpane" class="pad"></div></section>
     <section data-pane="memory" class="scroll pad" id="memory" hidden></section>
     <section data-pane="engine" class="scroll pad" id="engine" hidden></section>
   </aside>

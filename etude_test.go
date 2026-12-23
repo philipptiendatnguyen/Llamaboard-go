@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -14,16 +15,36 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/zalando/go-keyring"
 	"time"
 )
 
 // TestMain keeps every test away from the real data folder.
 func TestMain(m *testing.M) {
+	switch os.Getenv("MCP_EXAMPLE") { // the tests start this program as an MCP server
+	case "1":
+		if err := exampleMCP().Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "broken":
+		fmt.Fprintln(os.Stderr, "something is missing")
+		os.Exit(1)
+	}
+	if os.Getenv("LLAMABOARD_AS_APP") != "" { // or as the app itself
+		keyring.MockInit()
+		main()
+		return
+	}
 	home, err := os.MkdirTemp("", "llamaboard-test-")
 	if err != nil {
 		panic(err)
 	}
 	os.Setenv("ETUDE_HOME", home)
+	keyring.MockInit() // never the real key store
+	kdfRounds = 1000
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)
@@ -93,6 +114,19 @@ func TestPatchRejectsAndKeepsCRLF(t *testing.T) {
 	}
 	if _, err := replaceOnce("aa", "a", "b"); err == nil {
 		t.Fatal("ambiguous replace must fail")
+	}
+	const file = "a {\r\n\tone\r\n}\r\nb {\r\n\ttwo  \r\n}\r\n"
+	for _, x := range [][3]string{ // almost right copies, as small models make them
+		{"\ttwo\n}\n\n", "\t2\n}\n\n", "a {\r\n\tone\r\n}\r\nb {\r\n\t2\r\n}\r\n"},
+		{"4\tb {\n5\t\ttwo", "4\tc {\n5\t\ttwo", "a {\r\n\tone\r\n}\r\nc {\r\n\ttwo\r\n}\r\n"},
+		{"\n\tone \n", "", "a {\r\n}\r\nb {\r\n\ttwo  \r\n}\r\n"},
+		{"} \n", "]", ""},
+		{"\tthree\n", "x", ""},
+		{" \n ", "x", ""},
+	} {
+		if got, err := replaceOnce(file, x[0], x[1]); got != x[2] || (err == nil) != (x[2] != "") {
+			t.Errorf("%q: %q (%v)", x[0], got, err)
+		}
 	}
 }
 
@@ -434,42 +468,6 @@ func TestAgentLoopApprovalAndGuard(t *testing.T) {
 	must(t, err)
 	if len(list) != 1 || list[0].Title != "make a file" {
 		t.Fatalf("%+v", list)
-	}
-}
-
-func TestMCPAndHooks(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var m struct {
-			ID     *int64 `json:"id"`
-			Method string `json:"method"`
-		}
-		json.NewDecoder(r.Body).Decode(&m)
-		if m.ID == nil {
-			w.WriteHeader(202)
-			return
-		}
-		res := map[string]string{
-			"initialize": `{"capabilities":{"tools":{}}}`,
-			"tools/list": `{"tools":[{"name":"echo","description":"e","inputSchema":{"type":"object"}}]}`,
-			"tools/call": `{"content":[{"type":"text","text":"pong"}]}`,
-		}[m.Method]
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":%s}\n\n", *m.ID, res)
-	}))
-	defer srv.Close()
-	c := &mcpClient{cfg: MCPConfig{URL: srv.URL}, wait: map[int64]chan rpcMsg{}}
-	must(t, c.connect("t"))
-	m := NewMCP()
-	m.clients["t"] = c
-	text, _, err := m.Call(t.Context(), "mcp__t__echo", json.RawMessage(`{}`))
-	must(t, err)
-	if text != "pong" {
-		t.Fatal(text)
-	}
-	rt := &Runtime{srv: &Server{cfg: &Config{Hooks: map[string][]Hook{"PreToolUse": {{Matcher: "shell", Command: "exit 2"}}}}}}
-	s := &Session{Meta: Meta{Root: t.TempDir()}}
-	if rt.hook(t.Context(), "PreToolUse", "shell", s, nil) == "" || rt.hook(t.Context(), "PreToolUse", "read", s, nil) != "" {
-		t.Fatal("hook matcher or block failed")
 	}
 }
 

@@ -25,7 +25,10 @@ type appState struct {
 	ModelDirs   []string `json:"model_dirs,omitempty"`
 	LastModel   string   `json:"last_model,omitempty"`
 	Project     string   `json:"project,omitempty"`
+	Recent      []string `json:"recent,omitempty"`    // projects opened lately, the newest first
 	UpdateTS    int64    `json:"update_ts,omitempty"` // last look for a new release
+
+	Trust map[string]string `json:"trust,omitempty"` // hook files the user has allowed, by path, with their hash
 }
 
 func loadState(home string) (st appState) {
@@ -61,6 +64,7 @@ type Launcher struct {
 	log     ring
 	notify  func(LaunchStatus)
 	probes  []string // overridden by tests
+	asked   string   // the address on the command line, which comes before a saved one
 }
 
 var defaultProbes = []string{"http://127.0.0.1:9931", "http://127.0.0.1:8080", "http://127.0.0.1:1234"}
@@ -102,7 +106,7 @@ func (l *Launcher) Connect(s *Server) {
 		probes = defaultProbes
 	}
 	urls := []string{}
-	for _, u := range append([]string{st.Upstream, s.cfg.Upstream}, probes...) {
+	for _, u := range append([]string{l.asked, st.Upstream, s.cfg.Upstream}, probes...) {
 		if u != "" && !slices.Contains(urls, u) {
 			urls = append(urls, u)
 		}

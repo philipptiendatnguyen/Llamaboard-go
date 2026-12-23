@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,7 +60,7 @@ func realRel(root, rel string) (string, error) {
 	}
 }
 
-func readFile(root, rel string) ([]byte, error) {
+func openFile(root, rel string) (*os.File, error) {
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
@@ -67,13 +70,24 @@ func readFile(root, rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		f.Close()
 		return nil, fmt.Errorf("not a regular file: %s", rel)
-	} else if st.Size() > maxFile {
+	}
+	return f, nil
+}
+
+func readFile(root, rel string) ([]byte, error) {
+	f, err := openFile(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	if len(b) > maxFile {
 		return nil, fmt.Errorf("file larger than 8 MB: %s", rel)
 	}
-	return io.ReadAll(f)
+	return b, err
 }
 
 // writeFile writes atomically (temp + rename) inside the sandbox.
@@ -429,6 +443,7 @@ func applyPatch(content, patch string) (string, error) {
 type Snap struct {
 	Msg     string `json:"msg"` // user message that started the turn
 	Path    string `json:"path"`
+	Root    string `json:"root,omitempty"` // empty in old transcripts: the root of the session
 	SHA     string `json:"sha"`
 	Existed bool   `json:"existed"`
 }
@@ -437,7 +452,7 @@ func (st *Store) blob(sum string) string { return filepath.Join(st.dir, "blobs",
 
 func (st *Store) putBlob(b []byte) (string, error) {
 	sum := sha(b)
-	if _, err := os.Stat(st.blob(sum)); err == nil {
+	if now := time.Now(); os.Chtimes(st.blob(sum), now, now) == nil { // it is there; prune drops the oldest first
 		return sum, nil
 	}
 	return sum, writeAtomic(st.blob(sum), b, 0o600)
@@ -445,7 +460,7 @@ func (st *Store) putBlob(b []byte) (string, error) {
 
 // Snapshot records the pre-edit state of a file. It must succeed before any write.
 func (st *Store) Snapshot(sid, msg, root, rel string) error {
-	s := Snap{Msg: msg, Path: rel}
+	s := Snap{Msg: msg, Path: rel, Root: root}
 	b, err := readFile(root, rel)
 	switch {
 	case err == nil:
@@ -486,80 +501,65 @@ func (st *Store) Rewind(sid, msg string, dry bool) ([]FileDiff, error) {
 			after[m.ID] = true
 		}
 	}
-	first := map[string]Snap{}
-	var order []string
+	first := map[place]Snap{}
+	var order []place
 	for _, s := range sess.Snaps {
-		if _, seen := first[s.Path]; !seen && after[s.Msg] {
-			first[s.Path] = s
-			order = append(order, s.Path)
+		at := place{root: cmp.Or(s.Root, sess.Root), rel: s.Path}
+		if _, seen := first[at]; !seen && after[s.Msg] {
+			first[at] = s
+			order = append(order, at)
 		}
 	}
 	// Read every restore blob before touching anything, so a missing blob aborts cleanly.
-	type change struct {
-		path      string
-		want      []byte
-		exists    bool
-		cur       []byte
-		curExists bool
-	}
-	var plan []change
+	var plan []*change
 	out := []FileDiff{}
 	for _, p := range order {
-		s := first[p]
-		c := change{path: p, exists: s.Existed}
+		s, name := first[p], p.show(sess)
+		c := &change{place: p, gone: !s.Existed}
 		if s.Existed {
-			if c.want, err = os.ReadFile(st.blob(s.SHA)); err != nil {
-				return nil, fmt.Errorf("snapshot of %s is missing: %w", p, err)
+			if c.next, err = os.ReadFile(st.blob(s.SHA)); err != nil {
+				return nil, fmt.Errorf("snapshot of %s is missing: %w", name, err)
 			}
-			if sha(c.want) != s.SHA {
-				return nil, fmt.Errorf("snapshot of %s is corrupt", p)
+			if sha(c.next) != s.SHA {
+				return nil, fmt.Errorf("snapshot of %s is corrupt", name)
 			}
 		}
-		c.cur, err = readFile(sess.Root, p)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := c.load(); err != nil {
 			return nil, err
 		}
-		c.curExists = err == nil
-		if c.exists == c.curExists && string(c.cur) == string(c.want) {
+		if c.exists != c.gone && string(c.before) == string(c.next) {
 			continue
 		}
 		plan = append(plan, c)
-		out = append(out, FileDiff{Path: p, Diff: unified(p, string(c.cur), string(c.want))})
+		out = append(out, FileDiff{Path: name, Diff: previewOf(sess, []*change{c})})
 	}
 	if dry {
 		return out, nil
 	}
-	restore := func(path string, data []byte, exists bool) error {
-		if !exists {
-			return removeFile(sess.Root, path)
-		}
-		return writeFile(sess.Root, path, data)
-	}
-	for i, c := range plan {
-		if err := restore(c.path, c.want, c.exists); err != nil {
-			for _, done := range plan[:i] { // all or nothing
-				if e := restore(done.path, done.cur, done.curExists); e != nil {
-					err = errors.Join(err, e)
-				}
+	for _, c := range plan { // keep the content of this moment, so nothing is lost; no turn begins with it
+		if c.exists {
+			sum, err := st.putBlob(c.before)
+			if err == nil {
+				err = st.append(sid, rec{T: "snap", Snap: &Snap{Path: c.rel, Root: c.root, SHA: sum, Existed: true}})
 			}
-			return nil, fmt.Errorf("rewind aborted: %w", err)
-		}
-	}
-	// Keep the pre-rewind content so nothing is lost.
-	for _, c := range plan {
-		if c.curExists {
-			if _, err := st.putBlob(c.cur); err != nil {
+			if err != nil {
 				return nil, err
 			}
 		}
+	}
+	if err := putAll(plan); err != nil {
+		return nil, fmt.Errorf("rewind aborted: %w", err)
 	}
 	return out, st.append(sid, rec{T: "head", ID: target.Parent})
 }
 
 // ---- git and the hunk review panel ----
 
+// safeGit keeps git from starting a program that a folder names, just because the app looks into it.
+var safeGit = []string{"-c", "core.quotepath=off", "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"}
+
 func gitCmd(root string, args ...string) *exec.Cmd {
-	cmd := exec.Command("git", append([]string{"-C", root, "-c", "core.quotepath=off"}, args...)...)
+	cmd := exec.Command("git", append(append([]string{"-C", root}, safeGit...), args...)...)
 	hideWindow(cmd)
 	return cmd
 }
@@ -585,6 +585,7 @@ type staged struct {
 	cmd *exec.Cmd
 	ask io.WriteCloser
 	out *bufio.Reader
+	rev string // a commit to read from instead of the index
 }
 
 // openStaged returns nil when root is not in a repository. It finds that out while the process is starting.
@@ -601,7 +602,7 @@ func openStaged(root string) (*staged, error) {
 	if cmd.Start() != nil { // git is not installed
 		return nil, nil
 	}
-	g := &staged{cmd, ask, bufio.NewReader(out)}
+	g := &staged{cmd: cmd, ask: ask, out: bufio.NewReader(out)}
 	if !isRepo(root) {
 		g.close()
 		return nil, nil
@@ -613,7 +614,7 @@ func (g *staged) read(rel string) (text string, ok bool, err error) {
 	if strings.Contains(rel, "\n") { // the question ends at a line break
 		return "", false, nil
 	}
-	if _, err := io.WriteString(g.ask, ":./"+rel+"\n"); err != nil {
+	if _, err := io.WriteString(g.ask, g.rev+":./"+rel+"\n"); err != nil {
 		return "", false, err
 	}
 	head, err := g.out.ReadString('\n') // hash, type and size, or "… missing"
@@ -648,7 +649,7 @@ func (st *Store) baseline(sess *Session, rel string, index *staged) (string, boo
 		return string(b), true, err
 	}
 	for _, s := range sess.Snaps {
-		if s.Path == rel {
+		if s.Path == rel && cmp.Or(s.Root, sess.Root) == sess.Root {
 			if !s.Existed {
 				return "", false, nil
 			}
@@ -677,7 +678,7 @@ func changedPaths(sess *Session, repo bool) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	for _, s := range sess.Snaps {
-		if !seen[s.Path] {
+		if !seen[s.Path] && cmp.Or(s.Root, sess.Root) == sess.Root {
 			seen[s.Path] = true
 			out = append(out, s.Path)
 		}
@@ -686,6 +687,14 @@ func changedPaths(sess *Session, repo bool) ([]string, error) {
 }
 
 func lf(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
+// eol gives a text the line ends of another one.
+func eol(s, like string) string {
+	if strings.Contains(like, "\r\n") {
+		return strings.ReplaceAll(s, "\n", "\r\n")
+	}
+	return s
+}
 
 func (st *Store) Diff(sess *Session) ([]FileDiff, error) {
 	var paths []string
@@ -766,12 +775,6 @@ func (st *Store) Resolve(sess *Session, rel, hash, action string) error {
 	}
 	if hash != "" && h == nil {
 		return errors.New("hunk no longer matches the file; refresh the diff")
-	}
-	eol := func(s, like string) string {
-		if strings.Contains(like, "\r\n") {
-			return strings.ReplaceAll(s, "\n", "\r\n")
-		}
-		return s
 	}
 	switch action {
 	case "reject":
@@ -964,6 +967,27 @@ func (s *Server) fileRoutes(m *http.ServeMux) {
 		}
 		return out, nil
 	}))
+	m.HandleFunc("GET /api/files", api(func(r *http.Request) (any, error) { // paths that contain q, for mentions
+		root, err := s.sessionRoot(r.URL.Query().Get("s"))
+		if err != nil {
+			return nil, err
+		}
+		q, out, n := strings.ToLower(r.URL.Query().Get("q")), []string{}, 0
+		err = walk(r.Context(), root, func(_ fs.FS, p string) bool {
+			if n++; strings.Contains(strings.ToLower(p), q) && !hidden(s.cfg, place{root: root}, p) {
+				out = append(out, p)
+			}
+			return n < 50_000 && len(out) < 2000
+		})
+		far := func(p string) int { // the file's own name counts before its folders, then the shorter path
+			if strings.Contains(strings.ToLower(path.Base(p)), q) {
+				return len(p)
+			}
+			return 1000 + len(p)
+		}
+		slices.SortStableFunc(out, func(a, b string) int { return far(a) - far(b) })
+		return out[:min(len(out), 20)], err
+	}))
 	m.HandleFunc("GET /api/file", api(func(r *http.Request) (any, error) {
 		root, rel, err := open(r)
 		if err != nil {
@@ -1035,26 +1059,5 @@ func (s *Server) fileRoutes(m *http.ServeMux) {
 			return nil, err
 		}
 		return nil, s.worktreeOp(in.S, in.Op, in.Path, in.Branch)
-	}))
-	m.HandleFunc("POST /api/term", api(func(r *http.Request) (any, error) {
-		in, err := body[struct{ S, Cmd string }](r)
-		if err != nil {
-			return nil, err
-		}
-		root, err := s.sessionRoot(in.S)
-		if err != nil {
-			return nil, err
-		}
-		id, err := s.agents.procs.Start(root, in.Cmd, "", func(chunk string) {
-			s.bus.Emit(in.S, "term", map[string]string{"text": redact(chunk)})
-		})
-		return map[string]string{"id": id}, err
-	}))
-	m.HandleFunc("POST /api/term/kill", api(func(r *http.Request) (any, error) {
-		in, err := body[struct{ ID string }](r)
-		if err != nil {
-			return nil, err
-		}
-		return nil, s.agents.procs.Kill(in.ID)
 	}))
 }

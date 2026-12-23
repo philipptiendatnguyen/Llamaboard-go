@@ -94,8 +94,11 @@ function budget(c) {
     s.style.width = Math.min(100, 100 * p.tokens / (c.n_ctx || used || 1)) + '%';
     bar.append(s);
   });
-  return [el('h3', {}, 'Context, everything word for word'), bar, el('dl', { class: 'pairs' }, c.parts.flatMap((p, i) => [el('dt', {}, el('i', { class: 'pip p' + i }), p.name), el('dd', {}, count(p.tokens))]),
-    el('dt', {}, 'together'), el('dd', {}, count(used)))];
+  const free = Math.max(0, (c.n_ctx || 0) - used - (c.think || 0) - (c.answer || 0));
+  return [el('h3', {}, 'What fills the context'), bar, el('dl', { class: 'pairs' }, c.parts.flatMap((p, i) => [el('dt', {}, el('i', { class: 'pip p' + i }), p.name), el('dd', {}, count(p.tokens))]),
+    el('dt', {}, 'together'), el('dd', {}, (c.exact ? '' : '≈ ') + count(used)), ...c.n_ctx ? [['room for thinking', c.think ? count(c.think) : 'no fixed limit'], ['room for the answer', count(c.answer)], ['free', count(free)]].flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]) : []),
+    c.shortened && el('p', { class: 'muted' }, 'Older turns are shortened to fit.'), c.deferred?.length > 0 && el('details', {}, el('summary', {}, `${c.deferred.length} tools by name only, ${count(c.deferred_tokens)} tokens saved`), el('p', {}, 'The model looks one up when it needs it: ' + c.deferred.join(', '))),
+    c.by_text && el('p', { class: 'muted' }, 'This model writes its tool calls as text. They are read, repaired and checked before anything runs.'), c.error && el('p', { class: 'err' }, c.error)];
 }
 
 const names = (title, items) => items.length > 0 && [el('h3', {}, title), el('ul', { class: 'list facts' }, items.map(x => el('li', {}, el('span', { class: 'mono' }, x))))];

@@ -1,6 +1,6 @@
 // The project: its files, the changes of this chat hunk by hunk, the terminal, and the folder and branch below the message box.
-import { $, el, text, state, sid, api, toast, guard, modal, on, later } from './core.js';
-import { shown, showTab, toggleRail } from './layout.js';
+import { $, el, text, state, sid, api, toast, guard, modal, on, tell, later } from './core.js';
+import { shown, openRight } from './layout.js';
 import { worktrees } from './commands.js';
 
 const q = extra => new URLSearchParams({ s: sid(), ...extra });
@@ -123,21 +123,28 @@ export function hunkKey(key) {
   return !!step || !!act;
 }
 
-export const onDiff = later(() => { loadDiff(); loadTree(); loadBranch(); }, 150); // a run can change many files in a row
+export const onDiff = later(() => { loadDiff(); loadTree(); loadBranch(); tell('diff'); }, 150); // a run can change many files in a row
 
 // ---- terminal ----
 
 const TERM_MAX = 60000;
-let size = 0, proc = '';
+let size = 0, proc = '', unseen = '';
 const ended = new Set(); // a short command can end before its number is known here
 const showKill = () => { $('term-kill').hidden = !proc || ended.has(proc); };
 
-export function onTerm(said) {
-  const t = $('term'), low = t.scrollHeight - t.scrollTop - t.clientHeight < 40, clean = said.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-  t.append(clean);
-  size += clean.length;
+// A program can print thousands of lines in a moment. They are drawn once a frame, and not at all while nobody can see them.
+function drawTerm() {
+  const t = $('term'), low = t.scrollHeight - t.scrollTop - t.clientHeight < 40;
+  t.append(unseen);
+  size += unseen.length;
+  unseen = '';
   while (size > TERM_MAX && t.childNodes.length > 1) { size -= t.firstChild.length; t.firstChild.remove(); }
   if (low) t.scrollTop = t.scrollHeight;
+}
+
+export function onTerm(said) {
+  if (!unseen) requestAnimationFrame(drawTerm);
+  unseen = (unseen + said).slice(-TERM_MAX);
   const last = said.match(/^\n\[(\S+) /);
   if (last) { ended.add(last[1]); showKill(); }
 }
@@ -154,7 +161,7 @@ const run = guard(async e => {
 
 const kill = guard(async () => { if (proc) await api('/api/term/kill', { id: proc }); });
 
-export function clearTerm() { $('term').replaceChildren(); size = 0; }
+export function clearTerm() { $('term').replaceChildren(); size = 0; unseen = ''; }
 
 // ---- folder and branch ----
 
@@ -175,7 +182,7 @@ function showProject() {
 }
 
 export async function openProject() {
-  if (!state.info.desktop) { toggleRail('left', true); return showTab('left', 'files'); }
+  if (!state.info.desktop) return openRight('files');
   if (!(await api('/api/pick', { kind: 'project' })).path) return; // the dialog was cancelled
   localStorage.removeItem('session');
   location.reload();
@@ -193,5 +200,5 @@ export function initIDE() {
   on('session', () => { cur = -1; showProject(); onDiff(); });
   on('status', is => { if (!is) onDiff(); });
   on('wake', loadBranch);
-  on('server', () => { showProject(); $('open-folder').parentElement.hidden = !state.info.desktop; });
+  on('server', () => { showProject(); $('open-folder').hidden = !state.info.desktop; });
 }

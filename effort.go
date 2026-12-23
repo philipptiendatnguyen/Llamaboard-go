@@ -19,6 +19,7 @@ type ThinkCaps struct {
 	Most    int      `json:"most,omitempty"`    // largest limit that field took, 0 when nothing was refused
 	Loose   bool     `json:"loose,omitempty"`   // it took a limit and reasoned past it
 	Try     bool     `json:"try"`               // nothing is known, so send the value and see
+	Adapt   bool     `json:"-"`                 // Anthropic: the model decides itself how long to think, within a level
 }
 
 // The request fields that limit reasoning in tokens. Every server has its own.
@@ -27,14 +28,19 @@ const (
 	capVLLM  = "thinking_token_budget"  // vLLM
 	capOpen  = "reasoning"              // OpenRouter: an object with max_tokens
 	capQwen  = "thinking_budget"        // Alibaba Model Studio and SiliconFlow, next to enable_thinking
+
+	capAnthropic = "budget_tokens"  // Anthropic models without adaptive thinking
+	capGemini    = "thinkingBudget" // Gemini 2.5
 )
 
 // capRange is the smallest and the largest limit a field takes. With less room than the smallest, reasoning is
 // turned off.
 func capRange(field string) (low, high int) {
 	switch field {
-	case capOpen:
+	case capOpen, capAnthropic:
 		return 1024, math.MaxInt32
+	case capGemini:
+		return 512, 24576 // what every 2.5 model takes
 	case capQwen:
 		return 128, 32768
 	}
@@ -123,7 +129,7 @@ func planEffort(name string, info ServerInfo) Effort {
 	at, th := tierAt(name), info.Think
 	t := tiers[at]
 	e := Effort{Tier: t.name, Cap: th.Cap, Steps: t.steps, Directive: t.directive}
-	if th.Cap != capOpen && th.Cap != capQwen { // these take a number or a level, not both
+	if th.Cap == "" || th.Cap == capLlama || th.Cap == capVLLM { // the others take a number or a level, not both
 		e.Level = th.level(at)
 	}
 	return e
@@ -273,6 +279,13 @@ func (e Effort) apply(req map[string]any) {
 		if req["enable_thinking"] = e.Think > 0; e.Think > 0 {
 			req[capQwen] = e.Think
 		}
+	case capAnthropic:
+		if e.Think > 0 {
+			req[capAnthropic] = e.Think
+			req["max_tokens"] = e.Think + e.Answer // the limit for the reasoning counts towards it
+		}
+	case capGemini:
+		req[capGemini] = e.Think // 0 turns it off
 	}
 }
 
@@ -385,7 +398,7 @@ func (u *ultra) saw(tool, result string) {
 	switch tool {
 	case "todo":
 		u.planned = u.planned || !failed
-	case "write", "edit", "multi_edit":
+	case "write", "edit", "multi_edit", "patch", "replace_all", "move", "delete":
 		u.dirty = u.dirty || !failed
 	case "shell":
 		if !failed {

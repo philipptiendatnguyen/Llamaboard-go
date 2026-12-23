@@ -4,7 +4,7 @@ import { pref, setPref, applyLook } from './prefs.js';
 import { delay } from './stats.js';
 import { endpoints, look, forget, refreshInfo, pickModel, serverView } from './picker.js';
 import { refreshSessions, newSession } from './sessions.js';
-import { mcpList } from './commands.js';
+import { remote, schedules, tools } from './access.js';
 
 // set is one line: what it is, the control, and a note where the name does not say enough.
 const set = (name, control, note) => el('div', { class: 'set' }, el('span', {}, name), control, note && el('p', {}, note));
@@ -38,14 +38,25 @@ function appearance() {
 
 // ---- servers ----
 
-const KIND = [['', 'Find out'], ['llama.cpp', 'llama.cpp'], ['ollama', 'Ollama'], ['openai', 'OpenAI-compatible']];
-const NEW = { name: '', url: '', kind: '', key: '', n_ctx: 0, rate_in: 0, rate_out: 0 };
+const KIND = [['', 'Find out'], ['llama.cpp', 'llama.cpp'], ['ollama', 'Ollama'], ['openai', 'OpenAI, chat completions'], ['openai-responses', 'OpenAI, responses'], ['anthropic', 'Anthropic, messages'], ['gemini', 'Google Gemini']];
+const FACTS = [['tools', 'Calls tools'], ['vision', 'Reads images'], ['reasoning', 'Reasons first'], ['prompt_cache', 'Caches prompts']];
+const NUMBERS = [['n_ctx', 'Context window, tokens'], ['max_out', 'Longest answer, tokens'], ['rate_in', '$ per 1M read'], ['rate_out', '$ per 1M written'], ['rate_cache', '$ per 1M from the cache']];
+const YES = [['', 'Not known'], ['true', 'Yes'], ['false', 'No']];
+const select = (options, value) => el('select', {}, options.map(([id, label]) => el('option', { value: id, selected: id === String(value ?? '') }, label)));
+const yes = box => box.value ? box.value === 'true' : undefined;
+let presets = null; // the providers the app knows
 
 function servers() {
   const box = el('div');
-  const draw = () => box.replaceChildren(...endpoints().map(row), el('div', { class: 'row end' }, ...[['Ollama', 'http://127.0.0.1:11434', 'ollama'], ['LM Studio', 'http://127.0.0.1:1234', 'openai']].filter(([, url]) => !endpoints().some(e => e.url === url))
-    .map(([name, url, kind]) => el('button', { type: 'button', onclick: () => form({ ...NEW, name, url, kind }) }, `Add ${name}`)), el('button', { type: 'button', class: 'primary', onclick: () => form(NEW) }, 'Add a server')));
-  const again = async () => { await refreshInfo(); if (box.isConnected) draw(); };
+  const draw = guard(async () => {
+    presets ||= await api('/api/providers');
+    const found = el('div');
+    box.replaceChildren(...endpoints().map(row), found, el('div', { class: 'row end' }, el('button', { type: 'button', class: 'primary', onclick: () => form({}) }, 'Add a provider')));
+    const known = endpoints().map(e => { try { return new URL(e.url).port; } catch { return ''; } });
+    const local = (await api('/api/providers/local')).filter(p => !known.includes(new URL(p.url).port));
+    if (local.length) found.replaceChildren(el('h3', {}, 'Found on this computer'), ...local.map(p => el('div', { class: 'line' }, el('i', { class: 'dot on' }), el('strong', {}, p.name), el('span', { class: 'muted grow ell' }, `${p.models.length} models${p.loaded?.length ? `, ${p.loaded.length} loaded` : ''}`), el('button', { type: 'button', onclick: () => form({ name: p.name, url: p.url, kind: p.kind }) }, 'Add'))));
+  });
+  const again = async () => { await refreshInfo(); if (box.isConnected) await draw(); };
 
   function row(e) {
     const dot = el('i', { class: 'dot busy' }), facts = el('span', { class: 'muted ell grow' }, 'Checking…');
@@ -55,25 +66,46 @@ function servers() {
       facts.title = facts.textContent;
     };
     look(e.id).then(say, err => say({ online: false, error: err.message }));
+    const price = e.rate_in || e.rate_out ? `$${e.rate_in || 0} / $${e.rate_out || 0} per 1M` : e.local && 'Local · $0';
     return el('div', { class: 'server' }, el('div', { class: 'row' }, dot, el('strong', {}, e.name), e.active && el('span', { class: 'tag' }, 'In use'), e.fixed && el('span', { class: 'tag', title: 'Set up in settings.json' }, 'Fixed'), facts,
-      !e.active && el('button', { type: 'button', onclick: guard(async () => { await pickModel(e.id, serverView(e.id)?.info.model || ''); draw(); }) }, 'Use'), !e.fixed && el('button', { type: 'button', onclick: () => form(e) }, 'Change')),
-    el('p', { class: 'muted mono ell' }, [e.url, e.key && `key ${e.key}`, (e.rate_in || e.rate_out) && `$${e.rate_in || 0} / $${e.rate_out || 0} per 1M`].filter(Boolean).join(' · ')));
+      !e.active && el('button', { type: 'button', onclick: guard(async () => { await pickModel(e.id, e.default || serverView(e.id)?.info.model || ''); await draw(); }) }, 'Use'), !e.fixed && el('button', { type: 'button', onclick: () => form(e) }, 'Change')),
+    el('p', { class: 'muted mono ell' }, [e.url, e.key && (e.key.startsWith('env:') ? e.key : `key ${e.key}`), price].filter(Boolean).join(' · ')));
   }
 
   function form(e) {
-    const local = e.id === 'local';
+    const local = e.id === 'local', list = el('datalist', { id: 'models-of' }), models = structuredClone(e.models || {});
     const input = (key, props) => el('input', { value: e[key] || '', ...props });
-    const name = input('name', { required: true, maxLength: 60, disabled: local }), url = input('url', { required: true, class: 'mono', placeholder: 'http://127.0.0.1:8080' }), key = input('key', { class: 'mono', autocomplete: 'off', placeholder: e.id ? 'None' : 'sk-… or env:NAME' });
-    const kind = el('select', {}, KIND.map(([id, label]) => el('option', { value: id, selected: id === (e.kind || '') }, label)));
-    const vision = el('select', {}, [['', 'Not known'], ['true', 'Yes'], ['false', 'No']].map(([id, label]) => el('option', { value: id, selected: id === String(e.vision ?? '') }, label)));
-    const ctx = input('n_ctx', { type: 'number', min: 0, placeholder: 'If the server does not say' }), rateIn = input('rate_in', { type: 'number', min: 0, step: 'any', placeholder: '0' }), rateOut = input('rate_out', { type: 'number', min: 0, step: 'any', placeholder: '0' });
+    const name = input('name', { required: true, maxLength: 60, disabled: local }), url = input('url', { required: true, class: 'mono', placeholder: 'http://127.0.0.1:8080' }), key = input('key', { class: 'mono', autocomplete: 'off', type: 'password', placeholder: 'None' });
+    key.onfocus = () => key.select(); // a stored one shows as dots, and typing replaces it
+    const kind = select(KIND, e.kind), vision = select(YES, e.vision), bearer = el('input', { type: 'checkbox', checked: e.auth === 'bearer' }), usual = input('default', { class: 'mono', placeholder: 'The first one' });
+    const number = (k, from = e) => el('input', { type: 'number', min: 0, step: 'any', value: from[k] || '', placeholder: 'Not known' }), ctx = number('n_ctx'), rateIn = number('rate_in'), rateOut = number('rate_out');
+    usual.setAttribute('list', 'models-of');
+    const bearerRow = el('label', { class: 'check' }, bearer, 'Send the key as Authorization: Bearer, not as x-api-key'), hint = el('p', { class: 'muted' }), verdict = el('p', { role: 'status', class: 'muted' });
+    const adapt = () => {
+      const p = presets.find(p => p.url === url.value.trim());
+      bearerRow.hidden = kind.value !== 'anthropic';
+      hint.textContent = `The key is kept in the key store of your system, or encrypted with your passphrase where there is none. It never shows up in settings, logs or exports.${p?.env ? ` Write env:${p.env} to read it from that environment variable instead.` : ' Write env:NAME to read it from an environment variable instead.'}`;
+    };
+    kind.onchange = url.onchange = adapt;
+    const preset = !e.id && select([['', 'Another address'], ...presets.map((p, i) => [String(i), p.name])]);
+    if (preset) preset.onchange = () => { const p = presets[preset.value]; if (p) [name.value, url.value, kind.value] = [p.name.split(',')[0], p.url, p.kind]; adapt(); };
+    const entry = () => ({ id: e.id, name: name.value, url: url.value.trim(), key: key.value.trim(), kind: kind.value, auth: kind.value === 'anthropic' && bearer.checked ? 'bearer' : '', default: usual.value.trim(), vision: yes(vision), n_ctx: Number(ctx.value) || 0, rate_in: Number(rateIn.value) || 0, rate_out: Number(rateOut.value) || 0, models });
+    const offer = found => list.replaceChildren(...found.map(m => el('option', { value: m.id })));
+    if (e.id) offer(serverView(e.id)?.info.models || []);
+    const test = guard(async () => {
+      verdict.className = 'muted';
+      verdict.textContent = 'Asking…';
+      try {
+        const r = await api('/api/providers/test', entry()), n = r.info.models?.length || 0;
+        offer(r.info.models || []);
+        verdict.className = 'ok';
+        verdict.textContent = `It answers in ${delay(r.ping_ms)} as ${KIND.find(k => k[0] === r.info.kind)?.[1] || r.info.kind}, with ${n} model${n === 1 ? '' : 's'}.`;
+      } catch (err) { verdict.className = 'err'; verdict.textContent = err.message; }
+    });
     const save = guard(async ev => {
       ev.preventDefault();
       if (local) await api('/api/upstream', { url: url.value.trim(), key: key.value.trim() });
-      else {
-        const { id } = await api('/api/endpoints', { id: e.id, name: name.value, url: url.value, key: key.value, kind: kind.value, vision: vision.value ? vision.value === 'true' : undefined, n_ctx: Number(ctx.value) || 0, rate_in: Number(rateIn.value) || 0, rate_out: Number(rateOut.value) || 0 });
-        forget(id);
-      }
+      else forget((await api('/api/endpoints', entry())).id);
       await again();
     });
     const remove = guard(async () => {
@@ -81,11 +113,25 @@ function servers() {
       await api('/api/endpoints/' + e.id, undefined, 'DELETE');
       await again();
     });
-    box.replaceChildren(el('h3', {}, e.id ? e.name : 'New server'), el('form', { onsubmit: save }, el('div', { class: 'grid' }, el('label', {}, 'Name', name), el('label', {}, 'Address', url), el('label', { title: 'Write env:NAME to read it from an environment variable' }, 'API key', key), !local && el('label', {}, 'Kind', kind),
-      !local && el('label', {}, 'Context window, tokens', ctx), !local && el('label', {}, 'Reads images', vision), !local && el('label', {}, 'Price of 1M tokens read, $', rateIn), !local && el('label', {}, 'Price of 1M tokens written, $', rateOut)),
-    el('p', { class: 'muted' }, 'A key is kept on this computer in a file only you can read, or outside the app with env:NAME. It never shows up in logs, exports or requests on display.'),
+
+    // what the user knows better than the server, model by model
+    const which = el('input', { class: 'mono', placeholder: 'Name of a model' }), about = el('div');
+    which.setAttribute('list', 'models-of');
+    const describe = () => {
+      const id = which.value.trim(), m = models[id] || {};
+      if (!id) return about.replaceChildren(...Object.keys(models).length ? [el('div', { class: 'row wrap' }, Object.keys(models).map(k => el('button', { type: 'button', class: 'mono', onclick: () => { which.value = k; describe(); } }, k)))] : []);
+      const keep = (k, v) => { const next = { ...models[id], [k]: v }; if (v === undefined) delete next[k]; if (Object.keys(next).length) models[id] = next; else delete models[id]; };
+      about.replaceChildren(el('div', { class: 'grid' }, NUMBERS.map(([k, label]) => { const n = number(k, m); if (m[k] === 0) n.value = 0; n.onchange = () => keep(k, n.value === '' ? undefined : Number(n.value)); return el('label', {}, label, n); }), FACTS.map(([k, label]) => { const s = select(YES, m[k]); s.onchange = () => keep(k, yes(s)); return el('label', {}, label, s); })));
+    };
+    which.onchange = describe;
+    describe();
+    adapt();
+    box.replaceChildren(list, el('h3', {}, e.id ? e.name : 'New provider'), el('form', { onsubmit: save }, preset && el('label', {}, 'Provider', preset), el('div', { class: 'grid' }, el('label', {}, 'Name', name), el('label', {}, 'Address', url), el('label', {}, 'API key', key), !local && el('label', {}, 'Speaks', kind),
+      !local && el('label', {}, 'Model to start with', usual), !local && el('label', {}, 'Context window, tokens', ctx), !local && el('label', {}, '$ per 1M tokens read', rateIn), !local && el('label', {}, '$ per 1M tokens written', rateOut), !local && el('label', {}, 'Reads images', vision)), bearerRow, hint,
+    el('div', { class: 'row' }, el('button', { type: 'button', onclick: test }, 'Test connection'), verdict),
+    !local && el('details', {}, el('summary', {}, 'Single models'), el('p', {}, 'Where the server does not say, or says it wrong.'), el('label', {}, 'Model', which), about),
     el('div', { class: 'row end' }, e.id && !local && el('button', { type: 'button', onclick: remove }, 'Remove'), el('span', { class: 'grow' }), el('button', { type: 'button', onclick: draw }, 'Cancel'), el('button', { class: 'primary' }, 'Save'))));
-    (local ? url : name).focus();
+    (preset || (local ? url : name)).focus();
   }
   draw();
   return [box];
@@ -143,23 +189,18 @@ function data() {
 // ---- about ----
 
 function about() {
-  const result = el('p', {}, 'It asks GitHub for the latest release and sends nothing else.'), extra = el('div');
+  const result = el('p', {}, 'It asks GitHub for the latest release and sends nothing else.');
   const check = guard(async () => {
     const u = await api('/api/update', {});
     result.replaceChildren(...u.newer ? [`${u.latest} is out. `, el('a', { href: u.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open the download page')] : [`This is the latest version (${u.current}).`]);
   });
-  Promise.all([api('/api/remote'), mcpList()]).then(([r, mcp]) => {
-    const qr = el('div', { class: 'qr' });
-    if (r.qr) qr.innerHTML = r.qr; // drawn by this app's own server
-    extra.replaceChildren(el('h3', {}, 'Use it from a phone'), el('p', { class: 'muted' }, r.enabled ? 'Scan the code on a phone in the same network.' : r.hint), r.qr ? qr : '', ...(r.urls || []).map(u => el('p', { class: 'mono' }, u)), el('h3', {}, 'MCP servers'), ...mcp.length ? mcp : [el('p', { class: 'muted' }, 'None are set up in settings.json.')]);
-  }).catch(toast);
-  return [set('Llamaboard-go', el('span', {}, state.info.version), 'A desktop workbench for llama.cpp, Ollama and OpenAI-compatible servers.'), set('Project', el('span', { class: 'mono' }, state.info.project)),
-    el('div', { class: 'set' }, el('span', {}, 'Look for updates once a day'), flip('Look for updates once a day', 'updates'), result), el('div', { class: 'row end' }, el('button', { type: 'button', onclick: check }, 'Check now')), extra];
+  return [set('Llamaboard-go', el('span', {}, state.info.version), 'A desktop workbench for local and cloud models.'), set('Project', el('span', { class: 'mono' }, state.info.project)),
+    el('div', { class: 'set' }, el('span', {}, 'Look for updates once a day'), flip('Look for updates once a day', 'updates'), result), el('div', { class: 'row end' }, el('button', { type: 'button', onclick: check }, 'Check now'))];
 }
 
 // ---- the window ----
 
-const VIEWS = { Appearance: appearance, Servers: servers, Performance: performance, Data: data, About: about };
+const VIEWS = { Appearance: appearance, Servers: servers, Tools: tools, Schedules: schedules, Remote: remote, Performance: performance, Data: data, About: about };
 export const PAGES = Object.keys(VIEWS);
 
 // pages is a wide window with its sections listed on the left. The laboratory uses it too.

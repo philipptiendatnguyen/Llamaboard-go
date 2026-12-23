@@ -13,6 +13,10 @@ const PATHS = {
   warn: 'M8 2.8l5.8 10.2H2.2zM8 6.8v2.7M8 11.4h.01',
   pin: 'M6 2.5h4l-.6 4 2.1 2.2h-7l2.1-2.2zM8 8.7v4.8',
   flag: 'M4 13.5v-11h7.5l-2 3 2 3H4',
+  undo: 'M3 6.5h6.5a3.5 3.5 0 0 1 0 7H6M5.5 4 3 6.5 5.5 9',
+  chat: 'M2.5 3.5h11v7.5H7l-3 2.5V11H2.5z',
+  stop: 'M4.5 4.5h7v7h-7z',
+  folder: 'M2 4.5v8h12v-7H7.5L6 3.5H2z',
 };
 
 export function icon(name) {

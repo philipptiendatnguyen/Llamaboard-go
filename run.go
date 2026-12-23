@@ -11,10 +11,13 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,15 +34,28 @@ type run struct {
 	model     string
 	effort    Effort
 	ultra     *ultra
+	told      *sync.Map // notices the user has seen
+	allow     []string  // the only tools it may use; empty for all
+	skill     string    // the skill the user started
+	lead      string    // the session this one works for
+	name      string    // what the user knows a helper as
+	found     []Skill   // what skills returns
 }
 
 func (rt *Runtime) newRun(s *Session, in SendReq) *run {
-	r := &run{rt: rt, sid: s.ID, in: in, agent: in.Agent || s.Ultra, choice: s.Choice, prompt: cmp.Or(s.System, in.System)}
+	r := &run{rt: rt, sid: s.ID, in: in, agent: in.Agent || s.Ultra, choice: s.Choice, prompt: cmp.Or(s.System, in.System), told: &sync.Map{}}
 	if m, _ := in.Params["model"].(string); r.choice.Model == "" {
 		r.choice.Model = m
 	}
 	if s.Ultra {
 		r.ultra = &ultra{readOnly: s.Mode == "plan"}
+	}
+	if s.Job != nil {
+		r.lead, r.name, r.allow, r.skill = s.Job.Lead, s.Title, s.Job.Tools, s.Job.Skill
+	}
+	if k := in.skill; k != nil {
+		r.skill, r.allow = k.Name, k.Tools
+		r.aimSkill(k)
 	}
 	return r
 }
@@ -53,6 +69,9 @@ func (r *run) prepare(ctx context.Context) (err error) {
 		return err
 	}
 	r.model, r.effort = r.info.Model, planEffort(r.choice.Effort, r.info)
+	if n := r.in.MaxSteps; n > 0 {
+		r.effort.Steps = min(n, 1000)
+	}
 	if r.info.Asleep {
 		r.phase("Waking " + shortModel(r.model) + "…")
 	}
@@ -93,12 +112,34 @@ func (r *run) system(s *Session, tools []ToolDef, nctx int) string {
 	if r.ultra != nil {
 		b.WriteString(ultraDirective + "\n\n")
 	}
-	fmt.Fprintf(&b, "You are a coding agent in %s. Permission mode: %s. Use tools to inspect files before changing them. Paths are relative to the project.\n", s.Root, s.Mode)
-	b.WriteString("If you cannot emit native tool calls, reply with only: <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>\n")
-	if mem := r.rt.Memory(s.Root); mem != "" {
+	fmt.Fprintf(&b, "You are a coding agent in %s. Permission mode: %s. You reach its files and commands yourself, through tools: never ask the user to paste a file or run a command. "+
+		"Read a file before you change it. After a change, run the test or command that shows whether it works, and go on until it does. Paths are relative to the project.\n", s.Root, s.Mode)
+	if len(s.Dirs) > 0 {
+		b.WriteString("You may also use, with full paths: " + strings.Join(s.Dirs, ", ") + "\n")
+	}
+	if r.lead != "" {
+		b.WriteString("You work for another agent, which reads only your last message. Finish the task you are given, then answer with what it needs to know: results, files with lines, open questions.\n")
+	}
+	if r.rt.srv.store().hasTasks() {
+		b.WriteString("The project has a task board that all agents share: the board tool.\n")
+	}
+	if s.Mode == modePlan && r.lead != "" {
+		b.WriteString("Change nothing.\n")
+	} else if s.Mode == modePlan {
+		b.WriteString("Change nothing. Look at what matters, then save a plan with the plan tool: goal, steps, files, how to check the result.\n")
+	}
+	if r.byText() {
+		b.WriteString(describeTools(tools))
+	} else {
+		b.WriteString("If you cannot emit native tool calls, reply with only: " + callForm + "\n")
+	}
+	if more := r.later(s, tools); len(more) > 0 {
+		b.WriteString("More tools, which tool_search has to load before their first use: " + clip(strings.Join(more, ", "), max(400, nctx/8)) + "\n")
+	}
+	if mem := r.rt.Memory(s.source()); mem != "" {
 		b.WriteString("\n" + clip(mem, max(1000, nctx/2)) + "\n") // about 1/8 of the context
 	}
-	if skills := loadSkills(r.rt.srv.home, s.Root); len(skills) > 0 {
+	if skills := slices.DeleteFunc(slices.Clone(r.skills(s)), func(k Skill) bool { return !k.Auto }); len(skills) > 0 {
 		b.WriteString("\nSkills:\n")
 		for _, k := range skills {
 			fmt.Fprintf(&b, "- %s: %s\n", k.Name, clip(k.Description, 100))
@@ -110,19 +151,31 @@ func (r *run) system(s *Session, tools []ToolDef, nctx int) string {
 // assemble builds the next request. share drops below 1 after a server found the last one too long.
 func (r *run) assemble(s *Session, path []*Msg, tools []ToolDef, share float64) (assembled, error) {
 	nctx := int(float64(r.info.budget()) * share)
-	count := r.up.counter(r.model)
+	count, lacks := r.up.counter(r.model), r.senses()
 	schema := count.of(schemas(tools))
+	if lacks.calls = r.byText() || len(tools) == 0; lacks.calls {
+		schema = 0 // the tools are part of the instructions
+	}
 	notes := r.rt.srv.store().pinnedNotes()
 	if len(tools) > 0 {
 		notes = nil // agents read the whole project memory
 	}
 	reserve := r.reserve(nctx)
-	lacks := func(b *bool) bool { return b != nil && !*b }
 	a, err := assemble(assembleIn{sess: s, path: path, depth: depthOr(r.choice.Memory), system: r.system(s, tools, nctx),
 		model: r.model, notes: notes, budget: nctx - reserve - schema, hard: nctx - schema - 64, count: count,
-		lacks: senses{sight: lacks(r.info.Vision), hearing: lacks(r.info.Audio)}})
+		lacks: lacks})
 	a.limit = nctx - reserve/2
 	return a, err
+}
+
+// senses says what the model cannot take in, and whose reasoning it may get back.
+func (r *run) senses() senses {
+	lacks := func(b *bool) bool { return b != nil && !*b }
+	x := senses{sight: lacks(r.info.Vision), hearing: lacks(r.info.Audio)}
+	if dialects[r.info.Kind].decode != nil {
+		x.replay = r.up.ep.ID + "/" + r.model
+	}
+	return x
 }
 
 // reserve is the room a request keeps free for the reply: what the user set as its limit, else enough for a
@@ -158,6 +211,9 @@ func (r *run) build(ctx context.Context, s *Session, tools []ToolDef, share floa
 }
 
 func (r *run) request(a assembled, tools []ToolDef) request {
+	if r.byText() {
+		tools = nil
+	}
 	return request{up: r.up, info: r.info, model: r.model, effort: r.effort, sid: r.sid, msgs: a.Msgs, tools: tools, params: r.in.Params,
 		onDelta: func(text, reasoning string) {
 			r.rt.srv.bus.Emit(r.sid, "delta", map[string]string{"text": text, "reasoning": reasoning})
@@ -169,9 +225,13 @@ func wire(path []*Msg, lacks senses) []map[string]any {
 	out := []map[string]any{}
 	asText := map[string]bool{}
 	answered := map[string]bool{}
-	for _, m := range path {
-		if m.Role == "tool" {
+	turn := -1 // reasoning goes back to its author only while the author is still at it
+	for i, m := range path {
+		switch m.Role {
+		case "tool":
 			answered[m.CallID] = true
+		case "user", "summary":
+			turn = i
 		}
 	}
 	// Many chat templates insist on alternating roles, so neighbouring user messages become one.
@@ -182,7 +242,7 @@ func wire(path []*Msg, lacks senses) []map[string]any {
 		}
 		out = append(out, map[string]any{"role": "user", "content": content})
 	}
-	for _, m := range path {
+	for at, m := range path {
 		switch m.Role {
 		case "summary":
 			user("Summary of the conversation so far:\n" + m.Content)
@@ -198,6 +258,9 @@ func wire(path []*Msg, lacks senses) []map[string]any {
 			for _, c := range m.Calls {
 				if m.TextCalls {
 					asText[c.ID] = true
+				} else if lacks.calls {
+					asText[c.ID] = true
+					text += "\n<tool_call>" + string(jsonOf(map[string]any{"name": c.Function.Name, "arguments": argsJSON(c)})) + "</tool_call>"
 				} else if answered[c.ID] { // a cancelled run can leave calls without results
 					calls = append(calls, c)
 				}
@@ -208,6 +271,9 @@ func wire(path []*Msg, lacks senses) []map[string]any {
 			w := map[string]any{"role": "assistant", "content": text}
 			if len(calls) > 0 {
 				w["tool_calls"] = calls
+			}
+			if at > turn && lacks.replay != "" && lacks.replay == m.Endpoint+"/"+m.Model && len(calls) == len(m.Calls) && m.Replay != nil {
+				w[replayKey] = m.Replay
 			}
 			out = append(out, w)
 		case "user":
@@ -255,27 +321,34 @@ func joinContent(a, b any) any {
 	return slices.Concat(list(a), list(b))
 }
 
+type callPart struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type delta struct {
+	Content   string     `json:"content"`
+	Reasoning string     `json:"reasoning_content"` // llama.cpp, vLLM, DeepSeek
+	Thinking  string     `json:"reasoning"`         // Ollama, OpenRouter
+	Calls     []callPart `json:"tool_calls"`
+}
+
+type choice struct {
+	Delta  delta  `json:"delta"`
+	Finish string `json:"finish_reason"`
+}
+
 type chunk struct {
-	Choices []struct {
-		Delta struct {
-			Content   string `json:"content"`
-			Reasoning string `json:"reasoning_content"` // llama.cpp, vLLM, DeepSeek
-			Thinking  string `json:"reasoning"`         // Ollama, OpenRouter
-			Calls     []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"delta"`
-		Finish string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage    *Usage          `json:"usage"`
-	Timings  *Timings        `json:"timings"`
-	Progress *Progress       `json:"prompt_progress"`
-	Error    json.RawMessage `json:"error"`
+	Choices  []choice          `json:"choices"`
+	Usage    *Usage            `json:"usage"`
+	Timings  *Timings          `json:"timings"`
+	Progress *Progress         `json:"prompt_progress"`
+	Error    json.RawMessage   `json:"error"`
+	Replay   []json.RawMessage `json:"-"` // from a dialect: the reply in the server's own words
 }
 
 // Progress is how far llama-server has read the prompt.
@@ -366,6 +439,9 @@ func (q request) body() map[string]any {
 		req["tools"] = q.tools
 	}
 	q.effort.apply(req)
+	if q.info.Kind == kindResponses && q.effort.Control != byNothing {
+		req["reasoning_summary"] = "auto"
+	}
 	if q.prefill && llama {
 		req["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
 	}
@@ -379,7 +455,7 @@ func (q request) body() map[string]any {
 
 // optional are the fields a request can do without when a server turns them down. The limits for reasoning come
 // first: a complaint that names one of them is not about reasoning_effort.
-var optional = []string{capLlama, capVLLM, capQwen, "enable_thinking", capOpen,
+var optional = []string{capLlama, capVLLM, capQwen, "enable_thinking", capOpen, capAnthropic, capGemini, "reasoning_summary",
 	"reasoning_effort", "max_tokens", "temperature", "top_p", "seed", "stop", "stream_options", "response_format"}
 
 // yield gives in to a server that refuses a field and says what it did.
@@ -403,8 +479,15 @@ func refusedField(err error, req map[string]any) string {
 	}
 	for _, k := range optional {
 		words := k
-		if k == "reasoning_effort" {
-			words = "reasoning|reasoning_effort|think|thinking"
+		switch k {
+		case "reasoning_effort":
+			words = "reasoning|reasoning_effort|think|thinking|thinkingLevel|output_config|effort"
+		case "reasoning_summary":
+			words = "summary|summaries"
+		case "max_tokens":
+			words = "max_tokens|max_output_tokens|maxOutputTokens"
+		case capGemini:
+			words = "thinking.?budget"
 		}
 		if _, sent := req[k]; sent && regexp.MustCompile(`(?i)\b(`+words+`)\b`).MatchString(err.Error()) {
 			return k
@@ -472,18 +555,25 @@ func (rt *Runtime) open(ctx context.Context, q request, req map[string]any, x *E
 		}
 	}
 	for waits := 0; ; {
-		b, err := json.Marshal(req)
+		path, native := "/v1/chat/completions", req
+		if d := dialects[q.info.Kind]; d.encode != nil {
+			path, native = d.encode(q, req)
+		}
+		b, err := json.Marshal(native)
 		if err != nil {
 			return nil, err
 		}
-		x.sending(b)
-		res, err := q.up.do(ctx, "POST", "/v1/chat/completions", b)
+		x.sending(path, b)
+		res, err := q.up.do(ctx, "POST", path, b)
 		x.answered(res, err)
 		if err == nil {
 			return res, nil
 		}
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
+		}
+		if forget(err, req) { // the server no longer accepts its own reasoning; it can work without it
+			continue
 		}
 		if k := refusedField(err, req); k != "" { // every round removes or lowers a field, so this ends
 			note(q.giveIn(req, k, err))
@@ -566,13 +656,20 @@ func (rt *Runtime) complete(ctx context.Context, q request) (*Msg, error) {
 	var usage *Usage
 	finish := ""
 	calls := map[int]*ToolCall{}
+	read := readChunk
+	if d := dialects[q.info.Kind]; d.decode != nil {
+		read = d.decode()
+	}
 	res, err := rt.open(ctx, q, req, x)
 	if err == nil {
 		err = readSSE(ticking{res.Body, func() { idle.Reset(limit) }}, func(data []byte) error {
 			x.chunk(data)
-			var c chunk
-			if err := json.Unmarshal(data, &c); err != nil {
+			c, err := read(data)
+			if err != nil {
 				return fmt.Errorf("the server sent a broken chunk: %w", err)
+			}
+			if c.Replay != nil {
+				m.Replay = c.Replay
 			}
 			if len(c.Error) > 0 && string(c.Error) != "null" {
 				return errors.New("the server stopped with an error: " + explain(http.StatusInternalServerError, data))
@@ -647,7 +744,7 @@ func (rt *Runtime) complete(ctx context.Context, q request) (*Msg, error) {
 	if finish == "length" {
 		m.Stats.Finish = finish
 	}
-	m.Stats.Cost = q.up.price(m.Stats)
+	m.Stats.Cost = q.up.price(q.model, m.Stats)
 	for _, i := range slices.Sorted(maps.Keys(calls)) {
 		m.Calls = append(m.Calls, *calls[i])
 	}
@@ -658,6 +755,27 @@ func (rt *Runtime) complete(ctx context.Context, q request) (*Msg, error) {
 	return m, err
 }
 
+// nudge is said once when the first reply to the user only talks about files. Small models do that in about one of
+// six tasks, and nearly always go to work after it.
+const nudge = "No tool was used, so nothing has been done yet. Do it yourself now: reply with a tool call. Only if this needs no tool at all, answer it directly."
+
+// unchanged stands in for a result that is in the request already.
+const unchanged = "Same result as before, shown above. Nothing has changed, so do not look again. Take the next step now: change the file, or run the command."
+
+var quoted = regexp.MustCompile("`([^`\\s]+)`")
+
+// namesFile reports a text that quotes the name of a file in the project.
+func namesFile(root, text string) bool {
+	return slices.ContainsFunc(quoted.FindAllStringSubmatch(text, 20), func(m []string) bool {
+		p := filepath.FromSlash(m[1])
+		if !filepath.IsLocal(p) {
+			return false
+		}
+		fi, err := os.Stat(filepath.Join(root, p))
+		return err == nil && fi.Mode().IsRegular()
+	})
+}
+
 func (r *run) loop(ctx context.Context) error {
 	rt := r.rt
 	if err := r.prepare(ctx); err != nil {
@@ -665,13 +783,14 @@ func (r *run) loop(ctx context.Context) error {
 	}
 	last, same := "", 0
 	broken := map[string]int{}
+	seen, idle := map[string]string{}, 0 // what the looking tools returned, and how often in a row that was known
 	share := 1.0
 	for step := 0; step < r.effort.Steps; step++ {
 		rt.mu.Lock()
 		notes := rt.inbox[r.sid]
 		delete(rt.inbox, r.sid)
 		rt.mu.Unlock()
-		s, err := rt.srv.store().Load(r.sid)
+		s, err := rt.worker(r.sid)
 		if err != nil {
 			return err
 		}
@@ -682,13 +801,19 @@ func (r *run) loop(ctx context.Context) error {
 			s.Todos = nil
 		}
 		for _, n := range notes {
-			m := &Msg{Parent: s.Head, Role: "user", Content: "[message from another session] " + n}
+			m := &Msg{Parent: s.Head, Role: "user", Content: n.String()}
+			if r.stamp(m); n.from != "" {
+				m.Auto, m.Name = true, "news"
+			}
 			if err := rt.add(r.sid, m); err != nil {
 				return err
 			}
+			if !m.Auto { // what changes from here on belongs to this message
+				r.turn = m.ID
+			}
 			s.Msgs, s.Head = append(s.Msgs, m), m.ID
 		}
-		tools := r.tools(s, nil)
+		tools := r.tools(s)
 		req, q, err := r.build(ctx, s, tools, share)
 		if err != nil {
 			return err
@@ -700,13 +825,26 @@ func (r *run) loop(ctx context.Context) error {
 			step--
 			continue
 		}
+		if len(q.tools) > 0 && m.Content+m.Reasoning == "" && refusesTools(cerr) {
+			r.up.refuse(r.model, toolsField)
+			r.phase("This server takes no tools. Describing them in words…")
+			step--
+			continue
+		}
 		m.Parent = s.Head
 		r.stamp(m)
 		m.Stats.SavedN, m.Stats.SavedEst = saved()
 		r.learn(req, tools, m.Stats)
 		if len(tools) > 0 && len(m.Calls) == 0 && cerr == nil {
-			m.Calls = textCalls(m.Content, tools)
+			if m.Calls = textCalls(m.Content, r.offer(s)); m.Calls == nil && isLocalHost(r.up.host()) {
+				m.Calls = closingCall(m.Content, s.path(s.Head), r.offer(s))
+			}
 			m.TextCalls = m.Calls != nil
+		}
+		if m.Stats.Finish != "length" { // a call that was cut off is reported as it is, not mended
+			for i, c := range m.Calls {
+				m.Calls[i], _ = fixCall(r.offer(s), c)
+			}
 		}
 		if m.Content != "" || m.Reasoning != "" || len(m.Calls) > 0 {
 			if err := rt.add(r.sid, m); err != nil {
@@ -717,14 +855,22 @@ func (r *run) loop(ctx context.Context) error {
 			return cerr
 		}
 		if len(m.Calls) == 0 {
-			if r.ultra == nil || m.ID == "" {
-				return nil
+			if m.ID == "" {
+				return errors.New("the model gave no answer")
 			}
-			text := r.ultra.next(s.Todos, m.Content)
+			if r.in.unattended && m.Stats.Finish == "length" { // else the user sees it and can have it continued
+				return errors.New("the answer was cut off at the token limit")
+			}
+			name, text := "ultracode", ""
+			if r.ultra != nil {
+				text = r.ultra.next(s.Todos, m.Content)
+			} else if x := s.find(s.Head); len(tools) > 0 && isLocalHost(r.up.host()) && x != nil && x.Role == "user" && !x.Auto && namesFile(s.Root, m.Content) {
+				name, text = "nudge", nudge
+			}
 			if text == "" {
 				return nil
 			}
-			n := &Msg{Parent: m.ID, Role: "user", Name: "ultracode", Auto: true, Content: text}
+			n := &Msg{Parent: m.ID, Role: "user", Name: name, Auto: true, Content: text}
 			r.stamp(n)
 			if err := rt.add(r.sid, n); err != nil {
 				return err
@@ -748,6 +894,14 @@ func (r *run) loop(ctx context.Context) error {
 		for _, c := range m.Calls {
 			res := r.call(ctx, s, c)
 			res.Parent, res.Role, res.CallID, res.Name = parent, "tool", c.ID, c.Function.Name
+			k := c.Function.Name + c.Function.Arguments
+			if !lookTools[c.Function.Name] {
+				idle = 0
+			} else if text := res.Content; seen[k] != text {
+				seen[k], idle = text, 0
+			} else if strings.Contains(req.sent, text) { // small models read the same files over and over
+				res.Content, idle = unchanged, idle+1
+			}
 			if err := rt.add(r.sid, res); err != nil {
 				return err
 			}
@@ -756,7 +910,6 @@ func (r *run) loop(ctx context.Context) error {
 				r.ultra.saw(c.Function.Name, res.Content)
 			}
 			if strings.HasPrefix(res.Content, "error: ") {
-				k := c.Function.Name + c.Function.Arguments
 				broken[k]++
 				stuck = stuck || broken[k] == 3
 			}
@@ -764,12 +917,22 @@ func (r *run) loop(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if idle > 4 {
+			return errors.New("stopped: the model keeps looking at things it has seen already")
+		}
 		if stuck { // catches edit/read/edit loops that the consecutive check misses
 			return errors.New("stopped: the same tool call failed three times")
 		}
 	}
-	return fmt.Errorf("stopped after %d tool steps, the limit at %s effort", r.effort.Steps, r.effort.Tier)
+	if r.in.MaxSteps > 0 {
+		return stepLimit(fmt.Sprintf("stopped after %d tool steps, the limit set for this run", r.effort.Steps))
+	}
+	return stepLimit(fmt.Sprintf("stopped after %d tool steps, the limit at %s effort", r.effort.Steps, r.effort.Tier))
 }
+
+type stepLimit string
+
+func (e stepLimit) Error() string { return string(e) }
 
 // learn improves the token estimate for this model. Images would distort it: their cost is not in the text.
 func (r *run) learn(req assembled, tools []ToolDef, st *Stats) {
@@ -869,7 +1032,7 @@ func (rt *Runtime) compact(ctx context.Context, sid string) error {
 		return err
 	}
 	var b strings.Builder
-	for _, m := range wire(s.path(s.Head), senses{true, true}) {
+	for _, m := range wire(s.path(s.Head), senses{sight: true, hearing: true}) {
 		c, _ := m["content"].(string)
 		fmt.Fprintf(&b, "%s: %s\n", m["role"], clip(c, 1200))
 	}
@@ -896,7 +1059,7 @@ func (rt *Runtime) Compact(sid string) error {
 	if _, err := rt.srv.store().Load(sid); err != nil {
 		return err
 	}
-	return rt.start(sid, func(ctx context.Context) error { return rt.compact(ctx, sid) })
+	return rt.start(sid, nil, func(ctx context.Context) error { return rt.compact(ctx, sid) })
 }
 
 // peek is a run that is only looked at: it loads no model and works without a server. Without an id it is a chat
@@ -933,7 +1096,7 @@ func (rt *Runtime) Budget(ctx context.Context, sid string, in SendReq) (any, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	tools := r.tools(s, nil)
+	tools := r.tools(s)
 	view := append(slices.Clone(s.path(s.Head)), &Msg{ID: "next", Role: "user", Content: in.Content, Attachments: in.Attachments})
 	next := func() request {
 		a, _ := r.assemble(s, view, tools, 1) // a request that is too long has no room left, and that is the answer
@@ -967,7 +1130,7 @@ func (rt *Runtime) Recall(ctx context.Context, sid string, agent bool) (any, err
 	if n := len(path); n == 0 || path[n-1].Role != "user" { // stand-in for the message to come
 		view, extra = append(slices.Clone(path), &Msg{ID: "next", Role: "user"}), 1
 	}
-	tools := r.tools(s, nil)
+	tools := r.tools(s)
 	depth := depthOr(r.choice.Memory)
 	modes, full := map[string]any{}, -1
 	fixed, exact := r.up.count(ctx, r.model, schemas(tools))
@@ -999,7 +1162,7 @@ func (rt *Runtime) Recall(ctx context.Context, sid string, agent bool) (any, err
 		"files": append([]string{}, changed(path)...), "failing": append([]string{}, failing(path, nil)...)}, nil
 }
 
-// Context reports the token budget by section, using the server's tokenizer where it has one.
+// Context accounts for the next request: what each part of it takes, what is left, and how the reply may use that.
 func (rt *Runtime) Context(ctx context.Context, sid string, agent bool) (any, error) {
 	s, r, err := rt.peek(sid, SendReq{Agent: agent})
 	if err != nil {
@@ -1007,22 +1170,58 @@ func (rt *Runtime) Context(ctx context.Context, sid string, agent bool) (any, er
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	count := func(text string) int { n, _ := r.up.count(ctx, r.model, text); return n }
-	tools := r.tools(s, nil)
-	mem := clip(rt.Memory(s.Root), max(1000, r.info.budget()/2))
-	sys := r.system(s, tools, r.info.budget())
-	var hist, toolOut strings.Builder
-	for _, m := range wire(s.path(s.Head), senses{}) {
+	exact := true
+	count := func(text string) int {
+		if text == "" {
+			return 0
+		}
+		n, ok := r.up.count(ctx, r.model, text)
+		exact = exact && ok
+		return n
+	}
+	tools := r.tools(s)
+	view := s.path(s.Head)
+	a, aerr := r.assemble(s, view, tools, 1)
+	q := r.request(a, tools)
+	q.room = r.up.measure(ctx, q, r.info.Caps.Tokenize && r.up.awake(r.model))
+
+	system, hist, results := "", "", ""
+	for i, m := range a.Msgs {
 		text := flat([]map[string]any{m})
-		if m["role"] == "tool" {
-			toolOut.WriteString(text)
-		} else {
-			hist.WriteString(text)
+		switch {
+		case i == 0 && m["role"] == "system":
+			system = text
+		case m["role"] == "tool":
+			results += text
+		default:
+			hist += text
 		}
 	}
-	memN := count(mem)
-	return map[string]any{"n_ctx": r.info.NCtx, "parts": []map[string]any{
-		{"name": "system", "tokens": max(0, count(sys)-memN)}, {"name": "memory", "tokens": memN},
-		{"name": "tools", "tokens": count(schemas(tools))}, {"name": "messages", "tokens": count(hist.String())},
-		{"name": "tool results", "tokens": count(toolOut.String())}}}, nil
+	guide, notes := "", ""
+	if len(tools) > 0 {
+		all := clip(rt.guidance(s.source())+rt.noted(), max(1000, r.info.budget()/2)) // as the instructions hold it
+		guide, notes, _ = strings.Cut(all, "## MEMORY.md\n")
+	}
+	described := schemas(q.tools)
+	if r.byText() {
+		described = describeTools(tools)
+	}
+	toolsN, guideN, notesN, ledgerN := count(described), count(guide), count(notes), count(a.Ledger)
+	rest := count(system) - guideN - notesN - ledgerN
+	if r.byText() {
+		rest -= toolsN
+	}
+	later := r.later(s, tools)
+	parts := []map[string]any{{"name": "system", "tokens": max(0, rest)}, {"name": "instructions", "tokens": guideN}, {"name": "notes", "tokens": notesN},
+		{"name": "tools", "tokens": toolsN}, {"name": "ledger", "tokens": ledgerN}, {"name": "history", "tokens": count(hist)}, {"name": "tool results", "tokens": count(results)}}
+	e := q.fitted(rt.thinkCap())
+	out := map[string]any{"n_ctx": r.info.NCtx, "model": r.model, "parts": parts, "exact": exact && q.room.Exact, "room": q.room, "effort": e,
+		"think": e.Think, "answer": e.Answer, "depth": depthOr(r.choice.Memory), "shortened": a.Shortened, "deferred": later, "by_text": r.byText()}
+	if len(later) > 0 {
+		out["deferred_tokens"] = max(0, count(schemas(r.offer(s)))-count(schemas(tools)))
+	}
+	if aerr != nil {
+		out["error"] = aerr.Error()
+	}
+	return out, nil
 }

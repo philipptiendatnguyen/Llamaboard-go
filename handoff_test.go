@@ -193,3 +193,28 @@ func TestSummaryStartsTheWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestLongTurnIsCutInPieces(t *testing.T) {
+	const room = 1000
+	turn, cuts, first := []*Msg{{Role: "user", Content: "fix it"}}, 0, ""
+	for i := range 60 {
+		turn = append(turn, &Msg{ID: fmt.Sprint(i), Role: "assistant", Content: "step"}, &Msg{Role: "tool", Content: strings.Repeat("x", 300)})
+		keep, moved := trimTurn(turn, room, 0)
+		if keep[0] != turn[0] || keep[len(keep)-1] != turn[len(turn)-1] || len(keep)+len(moved) != len(turn) || keep[1].Role != "assistant" {
+			t.Fatal(i, len(keep), len(moved))
+		}
+		if n := counter(0).all(keep); n > room {
+			t.Fatal(i, n)
+		}
+		if keep[1].ID != first {
+			cuts, first = cuts+1, keep[1].ID
+		}
+	}
+	if cuts > 20 { // cutting one step at a time would make it 50
+		t.Error("the start of the prompt changed", cuts, "times in 60 steps")
+	}
+	big := &Msg{Role: "tool", Content: strings.Repeat("y", 40000)}
+	if keep, _ := trimTurn(append(turn, &Msg{Role: "assistant"}, big), room, 0); counter(0).all(keep) > room || len(big.Content) != 40000 {
+		t.Error("a long output is cut in the request only")
+	}
+}

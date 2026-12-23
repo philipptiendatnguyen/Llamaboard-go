@@ -5,21 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
-	"io"
 	"io/fs"
-	"net"
-	"net/http"
-	"net/netip"
-	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
 )
 
 // ---- redaction ----
@@ -43,7 +37,7 @@ func redact(s string) string {
 	})
 }
 
-// ---- globs and permissions ----
+// ---- globs ----
 
 var globCache sync.Map
 
@@ -90,310 +84,6 @@ func matchAny(pats []string, path string) bool {
 	return false
 }
 
-func validMode(m string) bool { return m == "plan" || m == "ask" || m == "auto" || m == "restricted" }
-
-type Decision int
-
-const (
-	Allow Decision = iota
-	Ask
-	Deny
-)
-
-var readOnly = map[string]bool{"read": true, "glob": true, "grep": true, "todo": true, "ask_user": true, "skill": true, "task": true}
-
-// decide is the single permission gate. paths are sandbox-relative (both as given and symlink-resolved).
-func decide(cfg *Config, mode, tool string, paths []string, cmd string) (Decision, string) {
-	for _, p := range paths {
-		if matchAny(cfg.DenyPaths, p) {
-			return Deny, "path matches deny_paths: " + p
-		}
-	}
-	for _, c := range cfg.DenyCmds {
-		if cmd != "" && glob(c, cmd, false) {
-			return Deny, "command matches deny_cmds"
-		}
-	}
-	if readOnly[tool] {
-		return Allow, ""
-	}
-	switch mode {
-	case "plan":
-		return Deny, "plan mode is read-only"
-	case "auto":
-		return Allow, ""
-	}
-	allowed := len(paths) > 0 && (tool == "write" || tool == "edit" || tool == "multi_edit")
-	for _, p := range paths {
-		allowed = allowed && matchAny(cfg.AllowPaths, p)
-	}
-	if cmd != "" && !strings.ContainsAny(cmd, ";&|<>`$(){}\n\r") { // a glob must not cover chained commands
-		for _, c := range cfg.AllowCmds {
-			allowed = allowed || glob(c, cmd, false)
-		}
-	}
-	if allowed {
-		return Allow, ""
-	}
-	if mode == "restricted" {
-		return Deny, "restricted mode: not on the allow list"
-	}
-	return Ask, ""
-}
-
-// ---- processes ----
-
-type ring struct {
-	mu         sync.Mutex
-	head, tail []byte
-	cut        int
-}
-
-const ringMax = 32 << 10
-
-func (r *ring) Write(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := len(p)
-	if k := min(len(p), ringMax/4-len(r.head)); k > 0 {
-		r.head, p = append(r.head, p[:k]...), p[k:]
-	}
-	r.tail = append(r.tail, p...)
-	if over := len(r.tail) - ringMax*3/4; over > 0 {
-		r.cut += over
-		r.tail = append(r.tail[:0], r.tail[over:]...)
-	}
-	return n, nil
-}
-
-func (r *ring) String() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cut == 0 {
-		return string(r.head) + string(r.tail)
-	}
-	return fmt.Sprintf("%s\n… %d bytes omitted …\n%s", r.head, r.cut, r.tail)
-}
-
-type proc struct {
-	id   string
-	cmd  *exec.Cmd
-	out  ring
-	done chan struct{}
-	err  error
-}
-
-type Procs struct {
-	mu sync.Mutex
-	m  map[string]*proc
-}
-
-type sink struct {
-	r    *ring
-	emit func(string)
-}
-
-func (s sink) Write(p []byte) (int, error) {
-	s.r.Write(p)
-	if s.emit != nil {
-		s.emit(string(p))
-	}
-	return len(p), nil
-}
-
-func shellCmd(kind, command string) *exec.Cmd {
-	if kind == "" {
-		kind = "bash"
-		if runtime.GOOS == "windows" {
-			kind = "powershell"
-		}
-	}
-	if kind == "powershell" {
-		exe := "powershell"
-		if runtime.GOOS != "windows" {
-			exe = "pwsh"
-		}
-		return exec.Command(exe, "-NoProfile", "-NonInteractive", "-Command", command)
-	}
-	exe, err := exec.LookPath("bash")
-	if err != nil {
-		exe = "sh"
-	}
-	return exec.Command(exe, "-c", command)
-}
-
-func (p *Procs) Start(dir, command, kind string, emit func(string)) (string, error) {
-	if strings.TrimSpace(command) == "" {
-		return "", errors.New("empty command")
-	}
-	c := shellCmd(kind, command)
-	pr := &proc{id: randID(4), cmd: c, done: make(chan struct{})}
-	c.Dir = dir
-	for _, e := range os.Environ() { // the server token must not leak to children
-		if !strings.HasPrefix(e, "ETUDE_TOKEN=") {
-			c.Env = append(c.Env, e)
-		}
-	}
-	w := sink{&pr.out, emit}
-	c.Stdout, c.Stderr = w, w
-	c.WaitDelay = 2 * time.Second
-	setProcGroup(c)
-	if err := c.Start(); err != nil {
-		return "", err
-	}
-	p.mu.Lock()
-	if p.m == nil {
-		p.m = map[string]*proc{}
-	}
-	for id, old := range p.m { // keep only the last 16 finished processes
-		select {
-		case <-old.done:
-			if len(p.m) >= 16 {
-				delete(p.m, id)
-			}
-		default:
-		}
-	}
-	p.m[pr.id] = pr
-	p.mu.Unlock()
-	go func() {
-		pr.err = c.Wait()
-		if emit != nil {
-			status := "exit 0"
-			if pr.err != nil {
-				status = pr.err.Error()
-			}
-			emit("\n[" + pr.id + " " + status + "]\n")
-		}
-		close(pr.done)
-	}()
-	return pr.id, nil
-}
-
-func (p *Procs) get(id string) (*proc, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if pr, ok := p.m[id]; ok {
-		return pr, nil
-	}
-	return nil, fmt.Errorf("no process %q", id)
-}
-
-// KillAll ends every process still running, on app exit.
-func (p *Procs) KillAll() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, pr := range p.m {
-		select {
-		case <-pr.done:
-		default:
-			killTree(pr.cmd.Process)
-		}
-	}
-}
-
-func (p *Procs) Kill(id string) error {
-	pr, err := p.get(id)
-	if err != nil {
-		return err
-	}
-	select {
-	case <-pr.done:
-		return nil
-	default:
-		return killTree(pr.cmd.Process)
-	}
-}
-
-// Run executes in the foreground; timeout or ctx cancel kills the whole tree.
-func (p *Procs) Run(ctx context.Context, dir, command, kind string, timeout time.Duration, emit func(string)) (string, error) {
-	id, err := p.Start(dir, command, kind, emit)
-	if err != nil {
-		return "", err
-	}
-	pr, err := p.get(id)
-	if err != nil {
-		return "", err
-	}
-	t := time.NewTimer(timeout)
-	defer t.Stop()
-	select {
-	case <-pr.done:
-		if pr.err != nil {
-			return pr.out.String() + "\n" + pr.err.Error(), nil
-		}
-		return pr.out.String(), nil
-	case <-t.C:
-		killTree(pr.cmd.Process)
-		<-pr.done
-		return pr.out.String(), fmt.Errorf("timed out after %s", timeout)
-	case <-ctx.Done():
-		killTree(pr.cmd.Process)
-		<-pr.done
-		return pr.out.String(), ctx.Err()
-	}
-}
-
-// ---- web_fetch ----
-
-var cgnat = netip.MustParsePrefix("100.64.0.0/10")
-
-func publicIP(s string) bool {
-	ip, err := netip.ParseAddr(s)
-	if err != nil {
-		return false
-	}
-	ip = ip.Unmap()
-	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() && !cgnat.Contains(ip) &&
-		!(ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip))
-}
-
-// Control runs on the resolved address of every connection, including redirects, so DNS tricks fail.
-var fetchClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: (&net.Dialer{
-	Timeout: 15 * time.Second,
-	Control: func(_, address string, _ syscall.RawConn) error {
-		h, _, err := net.SplitHostPort(address)
-		if err != nil || !publicIP(h) {
-			return fmt.Errorf("blocked non-public address %s", address)
-		}
-		return nil
-	}}).DialContext}}
-
-var (
-	dropRe  = regexp.MustCompile(`(?is)<(script|style|noscript|svg|head)\b.*?</(script|style|noscript|svg|head)>`)
-	tagRe   = regexp.MustCompile(`(?s)<[^>]*>`)
-	blankRe = regexp.MustCompile(`\n\s*\n\s*`)
-)
-
-func webFetch(ctx context.Context, raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.User != nil {
-		return "", errors.New("only http(s) URLs without credentials")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "etude-cc")
-	res, err := fetchClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
-	if err != nil {
-		return "", err
-	}
-	s := string(b)
-	if strings.Contains(res.Header.Get("Content-Type"), "html") {
-		s = html.UnescapeString(tagRe.ReplaceAllString(dropRe.ReplaceAllString(s, " "), " "))
-		s = blankRe.ReplaceAllString(s, "\n")
-	}
-	return res.Status + "\n" + s, nil
-}
-
 // ---- search ----
 
 var skipDirs = map[string]bool{".git": true, "node_modules": true, "vendor": true, "target": true, "dist": true, ".venv": true}
@@ -425,63 +115,87 @@ func walk(ctx context.Context, root string, fn func(fsys fs.FS, p string) bool) 
 	})
 }
 
-func globFiles(ctx context.Context, cfg *Config, root, pat string) (string, error) {
+// hidden reports a file the search tools leave out.
+func hidden(cfg *Config, at place, rel string) bool {
+	p := place{root: at.root, rel: path.Join(at.rel, rel)}
+	return matchAny(cfg.DenyPaths, p.rel) || isSealed(p.abs()) || cfg.home != "" && ownFile(cfg.home, p.abs())
+}
+
+// below names a file under a place for the model.
+func (p place) below(s *Session, rel string) string {
+	p.rel = path.Join(p.rel, rel)
+	return p.show(s)
+}
+
+func globFiles(ctx context.Context, cfg *Config, s *Session, at place, pat string) (string, error) {
 	var out []string
-	err := walk(ctx, root, func(_ fs.FS, p string) bool {
-		if (glob(pat, p, true) || !strings.Contains(pat, "/") && glob("**/"+pat, p, true)) && !matchAny(cfg.DenyPaths, p) {
-			out = append(out, p)
+	err := walk(ctx, at.abs(), func(_ fs.FS, p string) bool {
+		if (glob(pat, p, true) || !strings.Contains(pat, "/") && glob("**/"+pat, p, true)) && !hidden(cfg, at, p) {
+			out = append(out, at.below(s, p))
 		}
 		return len(out) < 500
 	})
 	if len(out) == 0 {
 		return "no matches", err
 	}
+	if len(out) == 500 {
+		out = append(out, "… only the first 500")
+	}
 	return strings.Join(out, "\n"), err
 }
 
+const maxMatches = 200
+
 // grepFiles uses ripgrep when present, else a native scan. Denied files are filtered either way.
-func grepFiles(ctx context.Context, cfg *Config, root, pattern, include string) (string, error) {
+func grepFiles(ctx context.Context, cfg *Config, s *Session, at place, pattern, include string) (string, error) {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return "", err
 	}
+	only := "."
+	if fi, err := os.Stat(at.abs()); err != nil {
+		return "", err
+	} else if !fi.IsDir() {
+		at.rel, only = path.Dir(at.rel), path.Base(at.rel)
+	}
 	var out []string
 	if rg, err := exec.LookPath("rg"); err == nil {
-		args := []string{"-n", "--no-heading", "--color=never", "-M", "300", "--max-count=50", "--path-separator=/"}
+		args := []string{"-n", "--no-heading", "--with-filename", "--color=never", "--hidden", "-g", "!.git", "-M", "300", "--max-columns-preview", "--max-count=50", "--path-separator=/"}
 		if include != "" {
 			args = append(args, "-g", include)
 		}
-		c := exec.CommandContext(ctx, rg, append(args, "-e", pattern, "--", ".")...)
+		c := exec.CommandContext(ctx, rg, append(args, "-e", pattern, "--", only)...)
 		hideWindow(c)
-		c.Dir = root
+		c.Dir = at.abs()
 		b, err := c.Output()
 		var ee *exec.ExitError
-		if err != nil && !(errors.As(err, &ee) && ee.ExitCode() == 1) {
+		if err != nil && !(errors.As(err, &ee) && ee.ExitCode() == 1) && len(b) == 0 {
 			return "", fmt.Errorf("rg: %w", err)
 		}
-		for _, l := range strings.Split(string(b), "\n") {
+		for l := range strings.SplitSeq(string(b), "\n") {
 			l = strings.TrimPrefix(l, "./")
-			if p, _, ok := strings.Cut(l, ":"); ok && !matchAny(cfg.DenyPaths, p) && len(out) < 200 {
-				out = append(out, strings.TrimRight(l, "\r"))
+			if p, rest, ok := strings.Cut(l, ":"); ok && !hidden(cfg, at, p) && len(out) < maxMatches {
+				out = append(out, at.below(s, p)+":"+strings.TrimRight(rest, "\r"))
 			}
 		}
 	} else {
-		err = walk(ctx, root, func(fsys fs.FS, p string) bool {
-			if matchAny(cfg.DenyPaths, p) || include != "" && !glob("**/"+include, p, true) {
+		err = walk(ctx, at.abs(), func(fsys fs.FS, p string) bool {
+			if only != "." && p != only || include != "" && !glob("**/"+include, p, true) || hidden(cfg, at, p) {
 				return true
 			}
 			if st, err := fs.Stat(fsys, p); err != nil || st.Size() > 1<<20 {
 				return true
 			}
 			b, err := fs.ReadFile(fsys, p)
-			if err != nil || strings.ContainsRune(string(b[:min(len(b), 4000)]), 0) {
+			if err != nil || isBinary(b) {
 				return true
 			}
-			for i, l := range strings.Split(string(b), "\n") {
-				if re.MatchString(l) {
-					out = append(out, fmt.Sprintf("%s:%d:%s", p, i+1, strings.TrimRight(l[:min(len(l), 300)], "\r")))
+			n := 0
+			for l := range strings.SplitSeq(string(b), "\n") {
+				if n++; re.MatchString(l) {
+					out = append(out, fmt.Sprintf("%s:%d:%s", at.below(s, p), n, strings.TrimRight(l[:min(len(l), 300)], "\r")))
 				}
-				if len(out) >= 200 {
+				if len(out) >= maxMatches {
 					return false
 				}
 			}
@@ -493,6 +207,9 @@ func grepFiles(ctx context.Context, cfg *Config, root, pattern, include string) 
 	}
 	if len(out) == 0 {
 		return "no matches", nil
+	}
+	if len(out) == maxMatches {
+		out = append(out, "… only the first matches; narrow it down with path or include")
 	}
 	return strings.Join(out, "\n"), nil
 }
@@ -530,35 +247,80 @@ func def(name, desc string, fields ...string) ToolDef {
 }
 
 var builtinTools = []ToolDef{
-	def("read", "Read a file with line numbers", "path:string", "offset:integer?", "limit:integer?"),
+	def("read", "Read a text file with line numbers", "path:string", "offset:integer?", "limit:integer?"),
+	def("ls", "List a folder and its subfolders", "path:string?", "depth:integer?"),
 	def("write", "Create or overwrite a file", "path:string", "content:string"),
 	def("edit", "Edit a file: unified diff in patch, or replace old with new", "path:string", "patch:string?", "old:string?", "new:string?"),
-	def("multi_edit", "Several {old,new} replacements, all or nothing", "path:string", "edits:array"),
-	def("glob", "Find files by glob", "pattern:string"),
-	def("grep", "Search file contents by regex", "pattern:string", "include:string?"),
+	def("multi_edit", "Several {old,new} replacements in one file, all or nothing", "path:string", "edits:array"),
+	def("patch", "Apply a unified diff to several files, all or nothing. New files come from /dev/null", "patch:string"),
+	def("replace_all", "Replace a text everywhere below path, for renames across files", "old:string", "new:string", "path:string?", "include:string?", "regex:boolean?"),
+	def("move", "Move or rename a file or folder", "path:string", "to:string"),
+	def("delete", "Delete a file or folder", "path:string"),
+	def("glob", "Find files by glob", "pattern:string", "path:string?"),
+	def("grep", "Search file contents by regex", "pattern:string", "include:string?", "path:string?"),
 	def("shell", "Run a command", "command:string", "shell:string?", "timeout:integer?", "background:boolean?"),
-	def("proc", "Read or kill a background process", "id:string", "kill:boolean?"),
-	def("web_fetch", "Fetch a public URL as text", "url:string"),
+	def("proc", "List background processes, or read or kill the one named by id", "id:string?", "kill:boolean?"),
+	def("git", "Run git in the project, such as status, diff, log -5 or commit -m \"text\"", "args:string"),
+	def("pr", "Pull requests and CI. op: view, list, diff, checks, logs, create, comment, review", "op:string", "number:integer?", "title:string?", "body:string?"),
+	def("web_fetch", "Fetch a public URL as Markdown", "url:string"),
+	def("web_search", "Search the web", "query:string"),
 	def("todo", "Replace the todo list of {text,status}", "todos:array"),
+	def("plan", "Save the plan as Markdown for the user to approve", "text:string"),
 	def("ask_user", "Ask the user a question", "question:string", "options:array?"),
 	def("remember", "Save a durable project fact", "note:string"),
-	def("skill", "Load a skill's instructions", "name:string"),
-	def("task", "Run a subagent with its own context", "prompt:string", "description:string?", "tools:array?", "fork:boolean?"),
+	def("recall", "Search the notes and earlier sessions of this project", "query:string"),
+	def("tool_search", "Load more tools by name or by keywords", "query:string"),
+	def("skill", "Load a skill's instructions, or with path a file that belongs to it", "name:string", "args:string?", "path:string?"),
+	def("task", "Give a task to an agent with its own context. It reads only, unless tools names more. worktree=true: it gets all tools and its own copy of the project. background=true: go on meanwhile. fork=true: it knows this conversation",
+		"prompt:string", "description:string?", "tools:array?", "worktree:boolean?", "background:boolean?", "fork:boolean?"),
+	def("agents", "Your agents. op: list, wait (one, or all without id), read, send (text), stop, merge or discard the changes of its copy", "op:string", "id:string?", "text:string?"),
+	def("browser", "Look into the user's browser. op: tabs, text or dom (query: CSS selector), console, network (query: a request's id shows its answer), eval (text: JavaScript), reload",
+		"op:string", "id:string?", "query:string?", "text:string?"),
+	def("board", "The project's shared task board. op: list, add (text), take, done, drop, edit, remove", "op:string", "id:string?", "text:string?", "note:string?"),
+}
+
+// offered says whether a tool makes sense in this session at all.
+func (r *run) offered(s *Session, name string) bool {
+	switch name {
+	case "task", "agents":
+		if r.lead != "" {
+			return false
+		}
+	case "plan":
+		return s.Mode == modePlan && r.lead == ""
+	case "web_search":
+		return r.rt.srv.searcher().engine != ""
+	case "browser":
+		return r.rt.srv.doors.settings().Browser != 0 && s.Mode != modePlan
+	case "git": // some of its commands only look
+		return true
+	case "skill":
+		return slices.ContainsFunc(r.skills(s), func(k Skill) bool { return k.Auto || k.Name == r.skill && k.base != "" })
+	}
+	if s.Mode == modePlan && strings.HasPrefix(name, mcpPrefix) {
+		rule, look := r.rt.srv.mcp.rule(name)
+		return look && rule == "allow"
+	}
+	return s.Mode != modePlan || readOnly[name]
 }
 
 type Args struct {
-	Path, Content, Patch, Old, New, Pattern, Include, Command, Shell, ID, URL, Question, Note, Name, Prompt, Description string
-	Offset, Limit, Timeout                                                                                               int
-	Background, Kill, Fork                                                                                               bool
-	Edits                                                                                                                []struct{ Old, New string }
-	Options, Tools                                                                                                       []string
-	Todos                                                                                                                []Todo
+	Path, To, Content, Patch, Old, New, Pattern, Include, Command, Shell, ID, URL, Question, Note, Name, Prompt, Description string
+	Args, Op, Title, Body, Query, Text                                                                                       string
+	Offset, Limit, Timeout, Depth, Number                                                                                    int
+	Background, Kill, Fork, Regex, Worktree                                                                                  bool
+	Edits                                                                                                                    []struct{ Old, New string }
+	Options, Tools                                                                                                           []string
+	Todos                                                                                                                    []Todo
+	skill                                                                                                                    string // the one a helper carries out
 }
 
 type Todo struct {
 	Text   string `json:"text"`
 	Status string `json:"status"`
 }
+
+var errPlaceholder = errors.New("refusing to write a [REDACTED] placeholder over a real secret; edit around it")
 
 func replaceOnce(content, old, new string) (string, error) {
 	if old == "" {
@@ -571,9 +333,43 @@ func replaceOnce(content, old, new string) (string, error) {
 	case 1:
 		return strings.Replace(content, old, new, 1), nil
 	case 0:
-		return "", errors.New("old text not found; read the file again")
+		next, n := replaceLines(content, old, new)
+		if n == 1 {
+			return next, nil
+		} else if n == 0 {
+			return "", errors.New("old text not found. Copy whole lines exactly as they are in the file, or use write with the complete new text of the file")
+		}
 	}
 	return "", errors.New("old text occurs more than once; include more context")
+}
+
+var numbered = regexp.MustCompile(`(?m)^ *\d+(?:\t|$)`)
+
+// replaceLines is for models that copy a text almost right. It takes whole lines that differ only by spaces at their
+// ends, blank lines around them, or the line numbers read shows. It also returns how many places fit.
+func replaceLines(content, old, new string) (string, int) {
+	lines := func(s string) []string { return strings.Split(strings.TrimSpace(lf(s)), "\n") }
+	if want := lines(old); len(numbered.FindAllString(strings.Join(want, "\n"), -1)) == len(want) {
+		old, new = numbered.ReplaceAllString(old, ""), numbered.ReplaceAllString(new, "")
+	}
+	old = strings.Trim(lf(old), "\n")
+	if strings.TrimSpace(old) == "" {
+		return "", 0
+	}
+	want, have, at, n := strings.Split(strings.TrimRight(old, " \t\n"), "\n"), strings.SplitAfter(content, "\n"), 0, 0
+	for i := range len(have) - len(want) + 1 {
+		if slices.EqualFunc(want, have[i:i+len(want)], func(w, h string) bool { return strings.TrimRight(w, " \t") == strings.TrimRight(h, " \t\r\n") }) {
+			at, n = i, n+1
+		}
+	}
+	if n != 1 {
+		return "", n
+	}
+	last, end := have[at+len(want)-1], ""
+	if new = strings.Trim(new, "\r\n"); new != "" {
+		end = last[len(strings.TrimRight(last, "\r\n")):]
+	}
+	return strings.Join(have[:at], "") + new + end + strings.Join(have[at+len(want):], ""), 1
 }
 
 // planEdit computes the new content for write, edit and multi_edit without touching disk.
@@ -597,27 +393,9 @@ func planEdit(tool string, a Args, cur string) (next string, err error) {
 		}
 	}
 	if err == nil && strings.Count(next, "[REDACTED]") > strings.Count(cur, "[REDACTED]") {
-		return "", errors.New("refusing to write a [REDACTED] placeholder over a real secret; edit around it")
+		return "", errPlaceholder
 	}
 	return next, err
-}
-
-func numbered(s string, offset, limit int) string {
-	ls := lines(s)
-	if offset < 1 {
-		offset = 1
-	}
-	if limit < 1 {
-		limit = 2000
-	}
-	var b strings.Builder
-	for i := offset - 1; i < len(ls) && i < offset-1+limit; i++ {
-		fmt.Fprintf(&b, "%d\t%s", i+1, ls[i])
-	}
-	if b.Len() == 0 {
-		return "(empty)"
-	}
-	return b.String()
 }
 
 // argsOf reads a call's arguments; broken JSON gives empty ones.

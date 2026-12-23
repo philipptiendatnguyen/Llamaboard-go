@@ -1,48 +1,63 @@
 // Slash commands, the command palette and the list of keys.
-import { $, el, state, sid, api, toast, guard, modal, on, tell } from './core.js';
+import { DEPTHS } from './card.js';
+import { $, el, state, sid, api, toast, guard, modal, on, tell, later, copy } from './core.js';
+import { codeBlock } from './md.js';
 import { shortModel, rank } from './stats.js';
 import { pref, setPref, PRESETS, setPreset } from './prefs.js';
-import { choice, setChoice, pickModel, openPicker, everyModel, endpoints, serverView, look, TIERS } from './picker.js';
+import { choice, setChoice, pickModel, openPicker, endpoints, serverView, look, TIERS, everyModel } from './picker.js';
 import { openRight, openDock } from './layout.js';
-import { ensureSession, openSession, newSession, refreshSessions, exportDialog } from './sessions.js';
+import { ensureSession, openSession, newSession, exportDialog, forkSession } from './sessions.js';
+import { openBoard } from './board.js';
+import { doctor } from './access.js';
+import { words } from './work.js';
 import { post } from './chat.js';
 import { setMode } from './composer.js';
-import { DEPTHS } from './card.js';
 import { openSettings, PAGES } from './settings.js';
 import { openLab } from './lab.js';
 
 const q = () => new URLSearchParams({ s: sid() });
 const list = (title, items) => modal(el('h3', {}, title), ...items.length ? items : [el('p', { class: 'muted' }, 'Nothing is set up.')]);
 
-const skillRows = skills => skills.map(k => el('div', {}, el('div', { class: 'row' }, el('strong', { class: 'grow' }, k.name), el('span', { class: 'mono muted' }, `~${k.tokens} tokens`)),
-  el('p', { class: 'muted' }, k.description), (k.issues || []).map(i => el('p', { class: 'warn' }, i))));
-const skills = async () => await api('/api/skills?' + q()) || [];
-
-export async function mcpList() {
-  return Object.entries(await api('/api/mcp') || {}).map(([name, v]) => el('div', {}, el('strong', {}, name), v.error ? el('p', { class: 'err' }, v.error)
-    : el('p', { class: 'muted mono' }, [...v.tools || [], ...v.resources || [], ...v.prompts || []].join('  ') || 'no tools'), !v.error && el('p', { class: 'muted' }, `${(v.resources || []).length} resources, ${(v.prompts || []).length} prompts`)));
-}
+// Skills are commands too. The app carries them out: the message goes to it as it is typed.
+let skills = [];
+const loadSkills = later(async () => { try { skills = await api('/api/skills?' + q()); } catch { /* the last ones stay */ } }, 300);
 
 // work asks for something that needs tools.
 async function work(content) {
-  if (pref('chat')) await setMode('ask');
+  if (state.running) return toast('Wait for the reply, or stop it with Esc');
+  if (pref('chat')) await setMode(state.sess?.mode || state.info.mode || 'ask');
   await post({ content });
 }
 
+// goBack puts the chat and the files back as they were before a message, once the user has seen what that changes.
+const goBack = guard(async p => {
+  if (state.running) return toast('Stop the reply first');
+  const id = sid(), files = await api(`/api/sessions/${id}/rewind`, { msg: p.msg, dry: true }) || [], view = el('div', { class: 'md' });
+  view.innerHTML = files.map(f => codeBlock('diff', f.diff || f.path)).join('');
+  modal(el('h3', {}, 'Go back to before this message?'), el('p', {}, files.length ? `${files.length} file${files.length === 1 ? ' is' : 's are'} put back as shown.` : 'No file changes. Only the conversation moves back.'), view,
+    el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: guard(async () => {
+      await api(`/api/sessions/${id}/rewind`, { msg: p.msg, dry: false });
+      $('modal').close();
+      await openSession(id);
+      tell('input', p.text);
+    }) }, 'Go back')));
+});
+
 async function rewind() {
   if (!sid()) return toast('There is nothing to rewind yet');
-  const id = sid(), points = await api(`/api/sessions/${id}/checkpoints`);
-  list('Go back to before a message', (points || []).reverse().map(p => el('button', { class: 'row', onclick: guard(async () => {
-    const files = await api(`/api/sessions/${id}/rewind`, { msg: p.msg, dry: true }) || [];
-    modal(el('h3', {}, 'Go back to before this message?'), el('p', {}, files.length ? `${files.length} file(s) are put back as they were.` : 'No file changes. Only the conversation moves back.'), files.map(f => el('pre', {}, f.diff || f.path)),
-      el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: guard(async () => {
-        await api(`/api/sessions/${id}/rewind`, { msg: p.msg, dry: false });
-        $('modal').close();
-        await openSession(id);
-        tell('input', p.text);
-      }) }, 'Go back')));
-  }) }, el('span', { class: 'grow ell' }, p.text), el('span', { class: 'muted' }, `${p.files} files`))));
+  const points = await api(`/api/sessions/${sid()}/checkpoints`);
+  list('Go back to before a message', (points || []).reverse().map(p => el('button', { class: 'row', onclick: () => goBack(p) }, el('span', { class: 'grow ell' }, p.text), el('span', { class: 'muted' }, `${p.files} files`))));
 }
+
+const copyLast = guard(async () => {
+  const byId = new Map((state.sess?.msgs || []).map(m => [m.id, m]));
+  let m = byId.get(state.sess?.head);
+  while (m && !(m.role === 'assistant' && words(m).text.trim())) m = byId.get(m.parent);
+  if (!m) return toast('There is no answer to copy yet');
+  await copy(words(m).text.trim());
+});
+
+const compact = async () => { if (sid()) await api(`/api/sessions/${sid()}/compact`, {}); else toast('There is nothing to summarise yet'); };
 
 export async function worktrees() {
   const g = await api('/api/git?' + q());
@@ -54,36 +69,25 @@ export async function worktrees() {
   el('form', { class: 'row end', onsubmit: e => { e.preventDefault(); op({ op: 'create', branch: name.value.trim() })(); } }, name, el('button', {}, 'Create')), g.status ? el('pre', {}, g.status) : '');
 }
 
-async function review() {
-  const diff = sid() ? await api('/api/diff?' + q()) : [];
-  if (!diff.length) return toast('There are no changes to review');
-  const body = diff.map(f => `--- ${f.path} ${f.note || ''}\n` + (f.hunks || []).map(h => `@@ line ${h.new_start + 1}\n${h.lines.join('')}`).join('\n')).join('\n');
-  await work('Review this diff for bugs, security problems and missing error handling. List findings with file and line, most severe first. Do not edit files.\n\n```diff\n' + body.slice(0, 8000) + '\n```');
-}
-
 // name: what it does, how, and whether it takes the text behind the command
 const COMMANDS = {
   help: ['Commands and keys', () => showKeys()],
   model: ['Model and effort', openPicker],
-  plan: ['Read-only plan mode, on or off', async () => { await setMode($('mode').value === 'plan' ? 'ask' : 'plan'); toast('The model may now: ' + $('mode').selectedOptions[0].text.toLowerCase()); }],
   diff: ['Review the changes', () => openRight('diff')],
   rewind: ['Go back, files included', rewind],
   resume: ['Open another chat', () => openPalette()],
-  fork: ['Copy this chat', async () => {
-    if (!sid()) return toast('There is nothing to copy yet');
-    const s = await api(`/api/sessions/${sid()}/fork`, {});
-    await refreshSessions();
-    await openSession(s.id);
-  }],
+  fork: ['Copy this chat', () => sid() ? forkSession(sid()) : toast('There is nothing to copy yet')],
   context: ['What fills the context', () => openRight('memory')],
-  compact: ['Summarise the older turns', async () => { if (sid()) await api(`/api/sessions/${sid()}/compact`, {}); else toast('There is nothing to summarise yet'); }],
+  compact: ['Summarise the older turns', compact],
   worktree: ['Git worktrees', worktrees],
-  hooks: ['Hooks from settings.json', async () => list('Hooks', Object.entries(await api('/api/hooks') || {}).flatMap(([event, hooks]) => hooks.map(h => el('div', { class: 'row' }, el('strong', {}, event), el('span', { class: 'mono' }, h.matcher || '*'), el('span', { class: 'mono muted grow ell', title: h.command }, h.command)))))],
-  skills: ['Skills and what they cost', async () => list('Skills', skillRows(await skills()))],
-  'skill-doctor': ['Problems in skills', async () => list('Skills with problems', skillRows((await skills()).filter(k => k.issues?.length)))],
-  mcp: ['MCP servers', async () => list('MCP servers', await mcpList())],
-  'code-review': ['Have the changes reviewed', review],
-  init: ['Write AGENTS.md', () => work('Explore this project (glob, read the main files), then write a short AGENTS.md: what it is, layout, build and test commands, conventions.')],
+  hooks: ['Commands that run by themselves', () => openSettings('Tools')],
+  skills: ['Skills and what they cost', () => openSettings('Tools')],
+  mcp: ['MCP servers', () => openRight('connect')],
+  agents: ['Agents at work for this chat', () => openRight('env')],
+  board: ['Tasks that all agents share', openBoard],
+  schedule: ['Tasks at set times', () => openSettings('Schedules')],
+  remote: ['Use it from a phone', () => openSettings('Remote')],
+  doctor: ['Check that everything works', doctor],
   memory: ['Shared memory and project notes', () => openRight('memory')],
   export: ['Save this chat to a file', () => exportDialog(sid())],
   compare: ['One prompt, several models', rest => openLab('Compare', rest), true],
@@ -91,8 +95,9 @@ const COMMANDS = {
   settings: ['Settings', () => openSettings()],
 };
 
-export const slashList = () => Object.entries(COMMANDS).map(([name, [help]]) => ({ name, help }));
+export const slashList = () => [...skills.filter(k => k.menu && !COMMANDS[k.name]).map(k => ({ name: k.name, help: [k.hint, k.description].filter(Boolean).join('  '), skill: true })), ...Object.entries(COMMANDS).map(([name, [help]]) => ({ name, help }))];
 export const runSlash = guard(async (name, rest) => {
+  if (!COMMANDS[name]) return work(`/${name} ${rest || ''}`.trim());
   const [, run, takesRest] = COMMANDS[name];
   await run(rest);
   if (rest?.trim() && !takesRest) tell('input', rest);
@@ -100,8 +105,8 @@ export const runSlash = guard(async (name, rest) => {
 
 // ---- keys ----
 
-const KEYS = [['Enter', 'Send'], ['Shift Enter', 'New line'], ['Up, Down', 'Earlier messages'], ['Esc', 'Stop the reply, close what is open'], ['Ctrl K', 'Go to anything'], ['Ctrl N', 'New chat (Alt N in a browser)'], ['Ctrl /', 'To the message box'],
-  ['Ctrl Shift M', 'Model and effort'], ['1 to 9', 'Pick a model in that list'], ['Ctrl B', 'Chats and files'], ['Ctrl Shift B', 'Changes, memory, monitor'], ['Ctrl `', 'Terminal'], ['Ctrl J', 'Requests'], ['Ctrl ,', 'Settings'], ['J, K', 'Next and last change'], ['A, X', 'Accept or reject it'], ['?', 'This list']];
+const KEYS = [['Enter', 'Send'], ['Ctrl Enter', 'Hand it over while the model works'], ['Shift Enter', 'New line'], ['Up, Down', 'Earlier messages'], ['Esc', 'Stop the reply, close what is open'], ['Ctrl K', 'Go to anything'], ['Ctrl N', 'New chat (Alt N in a browser)'], ['Ctrl /', 'To the message box'],
+  ['Ctrl Shift M', 'Model and effort'], ['1 to 9', 'Pick a model in that list'], ['Ctrl B', 'Chats'], ['Alt Left, Right', 'Back and forward through the chats'], ['Ctrl Shift B', 'Environment, connectors, changes'], ['Alt 1 to 9', 'Pinned model of that number'], ['Ctrl `', 'Terminal'], ['Ctrl J', 'Requests'], ['Ctrl ,', 'Settings'], ['J, K', 'Next and last change'], ['A, X', 'Accept or reject it'], ['?', 'This list']];
 const mac = /Mac|iP/.test(navigator.platform);
 
 export function showKeys() {
@@ -121,7 +126,7 @@ function collect() {
     ...DEPTHS.map(([id, name, note]) => go(`Shared memory: ${name}`, note, () => setChoice({ memory: id }))),
     ...Object.keys(PRESETS).map(name => go(`Sampling: ${name}`, 'preset', () => setPreset(name))), go('Sampling: server defaults', 'preset', () => setPreset('')),
     ...[['dark', 'Dark'], ['light', 'Light'], ['system', 'Like the system']].map(([id, name]) => go(`Theme: ${name}`, 'theme', () => setPref('theme', id))),
-    ...['diff', 'plan', 'memory', 'monitor', 'engine'].map(tab => go(document.querySelector(`[data-group=right] [data-tab=${tab}]`).textContent, 'panel', () => openRight(tab))), go('Terminal', 'Ctrl `', () => openDock('term')), go('Requests', 'Ctrl J', () => openDock('wire')),
+    ...['env', 'connect', 'diff', 'files', 'plan', 'memory', 'monitor', 'engine'].map(tab => go(document.querySelector(`[data-group=right] [data-tab=${tab}]`).textContent, 'panel', () => openRight(tab))), go('Terminal', 'Ctrl `', () => openDock('term')), go('Requests', 'Ctrl J', () => openDock('wire')),
     ...PAGES.map(name => go(`Settings: ${name}`, 'settings', () => openSettings(name))), go('Keys', '?', showKeys),
     ...slashList().map(c => go('/' + c.name, c.help, () => runSlash(c.name, '')))];
 }
@@ -150,7 +155,20 @@ export function initCommands() {
   $('btn-palette').onclick = openPalette;
   $('btn-lab').onclick = () => openLab('Compare');
   $('btn-settings').onclick = () => openSettings();
-  $('conn').onclick = () => openSettings('Servers');
+  $('conn').onclick = $('status-chip').onclick = () => openSettings('Servers');
+  $('p-copy').onclick = copyLast;
+  $('p-review').onclick = () => runSlash('review');
+  $('p-audit').onclick = () => runSlash('audit');
+  $('p-board').onclick = openBoard;
+  $('p-compact').onclick = guard(compact);
+  const list = () => $('btn-list').setAttribute('aria-pressed', String(pref('checklist', true)));
+  $('btn-list').onclick = () => setPref('checklist', !pref('checklist', true));
+  on('prefs', key => { if (key === 'checklist') list(); });
+  on('server', () => { list(); loadSkills(); });
+  on('session', loadSkills);
+  on('mcp', loadSkills); // their prompts are commands
+  on('status', is => { if (!is) loadSkills(); }); // it may have written one
+  on('rewind', goBack);
   $('pal-q').oninput = () => { pick = 0; fill(); };
   $('pal-q').onkeydown = e => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];

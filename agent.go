@@ -28,11 +28,13 @@ type Meta struct {
 	Title   string   `json:"title"`
 	Folder  string   `json:"folder,omitempty"`
 	Root    string   `json:"root,omitempty"`
+	Dirs    []string `json:"dirs,omitempty"` // more folders the user opened for this session
 	Mode    string   `json:"mode,omitempty"`
 	Forked  string   `json:"forked,omitempty"`
 	Pinned  bool     `json:"pinned,omitempty"`
 	Tags    []string `json:"tags,omitempty"`
 	System  string   `json:"system,omitempty"` // replaces the general system prompt in this chat
+	Job     *Job     `json:"job,omitempty"`    // set when the session works for another one
 	Updated int64    `json:"updated,omitempty"`
 	ID      string   `json:"id,omitempty"`
 	Choice
@@ -83,24 +85,26 @@ type ToolCall struct {
 }
 
 type Msg struct {
-	ID          string       `json:"id"`
-	Parent      string       `json:"parent"`
-	Role        string       `json:"role"` // user | assistant | tool | summary
-	Content     string       `json:"content"`
-	Reasoning   string       `json:"reasoning,omitempty"`
-	Calls       []ToolCall   `json:"calls,omitempty"`
-	CallID      string       `json:"call_id,omitempty"`
-	Name        string       `json:"name,omitempty"`
-	TextCalls   bool         `json:"text_calls,omitempty"` // tool calls were parsed out of plain text
-	Attachments []Attachment `json:"attachments,omitempty"`
-	Diff        string       `json:"diff,omitempty"`
-	Model       string       `json:"model,omitempty"`
-	Endpoint    string       `json:"endpoint,omitempty"`
-	Effort      string       `json:"effort,omitempty"`
-	Mode        string       `json:"mode,omitempty"` // chat | agent | ultracode
-	Auto        bool         `json:"auto,omitempty"` // written by the app, not typed by the user
-	Stats       *Stats       `json:"stats,omitempty"`
-	TS          int64        `json:"ts"`
+	ID        string     `json:"id"`
+	Parent    string     `json:"parent"`
+	Role      string     `json:"role"` // user | assistant | tool | summary
+	Content   string     `json:"content"`
+	Reasoning string     `json:"reasoning,omitempty"`
+	Calls     []ToolCall `json:"calls,omitempty"`
+	CallID    string     `json:"call_id,omitempty"`
+	Name      string     `json:"name,omitempty"`
+	TextCalls bool       `json:"text_calls,omitempty"` // tool calls were parsed out of plain text
+
+	Replay      []json.RawMessage `json:"replay,omitempty"` // the same reply in the server's own format, signed reasoning included
+	Attachments []Attachment      `json:"attachments,omitempty"`
+	Diff        string            `json:"diff,omitempty"`
+	Model       string            `json:"model,omitempty"`
+	Endpoint    string            `json:"endpoint,omitempty"`
+	Effort      string            `json:"effort,omitempty"`
+	Mode        string            `json:"mode,omitempty"` // chat | agent | ultracode
+	Auto        bool              `json:"auto,omitempty"` // written by the app, not typed by the user
+	Stats       *Stats            `json:"stats,omitempty"`
+	TS          int64             `json:"ts"`
 }
 
 // Stats are the server's timings for one reply plus what only the client can see.
@@ -131,6 +135,7 @@ type Session struct {
 	Head     string            `json:"head"`
 	Todos    []Todo            `json:"todos"`
 	Facts    []Fact            `json:"facts,omitempty"`
+	Plan     string            `json:"plan,omitempty"` // Markdown, written in plan mode
 	Snaps    []Snap            `json:"snaps,omitempty"`
 	Accepted map[string]string `json:"-"`
 	Running  bool              `json:"running"`
@@ -152,6 +157,9 @@ type Store struct {
 	mu            sync.Mutex
 	dir, projRoot string
 	metas         map[string]cachedMeta // by file path
+	shadows       map[string]*shadow    // by workspace
+	boardMu       sync.Mutex
+	blobLimit     int64 // bytes that file snapshots may take
 }
 
 // cachedMeta saves List from reading transcripts that have not changed.
@@ -161,7 +169,7 @@ type cachedMeta struct {
 	meta Meta
 }
 
-func NewStore(dir, root string) *Store { return &Store{dir: dir, projRoot: root} }
+func NewStore(dir, root string) *Store { return &Store{dir: dir, projRoot: root, blobLimit: blobsMax} }
 
 var idRe = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
@@ -254,6 +262,8 @@ func (st *Store) Load(id string) (*Session, error) {
 				s.Accepted[r.ID] = r.SHA
 			case r.T == "facts":
 				s.Facts = r.Facts
+			case r.T == "plan":
+				s.Plan = r.ID
 			}
 		}
 		if err == io.EOF {
@@ -452,6 +462,28 @@ func (st *Store) Restore(id string) error {
 	return os.Rename(filepath.Join(st.dir, "archive", id+".jsonl"), p)
 }
 
+// needed collects the snapshots that lines with these beginnings name, in all transcripts.
+func (st *Store) needed(prefixes ...string) (map[string]bool, error) {
+	used := map[string]bool{}
+	for _, dir := range []string{st.dir, filepath.Join(st.dir, "archive")} {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+		for _, f := range files {
+			if err := eachLine(f, func(line []byte) bool {
+				var r rec
+				if json.Unmarshal(line, &r) == nil {
+					if used[r.SHA] = true; r.Snap != nil {
+						used[r.Snap.SHA] = true
+					}
+				}
+				return true
+			}, prefixes...); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return used, nil
+}
+
 // Purge deletes an archived transcript for good, with the file snapshots only it still used.
 func (st *Store) Purge(id string) error {
 	if _, err := st.path(id); err != nil {
@@ -462,20 +494,9 @@ func (st *Store) Purge(id string) error {
 	if err := os.Remove(filepath.Join(st.dir, "archive", id+".jsonl")); err != nil {
 		return err
 	}
-	used := map[string]bool{}
-	for _, dir := range []string{st.dir, filepath.Join(st.dir, "archive")} {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
-		for _, f := range files {
-			if err := eachLine(f, func(line []byte) bool {
-				var r rec
-				if json.Unmarshal(line, &r) == nil && r.Snap != nil {
-					used[r.Snap.SHA] = true
-				}
-				return true
-			}, `{"t":"snap"`); err != nil {
-				return nil // cannot tell what is still needed, so keep every snapshot
-			}
-		}
+	used, err := st.needed(`{"t":"snap"`, `{"t":"accept"`)
+	if err != nil {
+		return nil // cannot tell what is still needed, so keep every snapshot
 	}
 	blobs, _ := os.ReadDir(filepath.Join(st.dir, "blobs"))
 	for _, b := range blobs {
@@ -642,7 +663,7 @@ func (st *Store) Fork(id, msg string) (*Session, error) {
 		msg = s.Head
 	}
 	m := s.Meta
-	m.Title, m.Forked = "Fork: "+m.Title, id
+	m.Title, m.Forked, m.Job = "Fork: "+m.Title, id, nil
 	n, err := st.create(m)
 	if err != nil {
 		return nil, err
@@ -659,7 +680,7 @@ func (st *Store) Fork(id, msg string) (*Session, error) {
 
 func (st *Store) Import(in Session) (*Session, error) {
 	m := in.Meta
-	m.Root, m.Mode, m.Forked, m.Endpoint = "", "ask", "", "" // never trust paths, permissions or servers from a file
+	m.Root, m.Dirs, m.Mode, m.Forked, m.Endpoint, m.Job = "", nil, "ask", "", "", nil // never trust paths, permissions or servers from a file
 	recs := []rec{{T: "todo", Todos: in.Todos}, {T: "facts", Facts: in.Facts}}
 	for _, x := range in.Msgs {
 		if x == nil || x.ID == "" {
@@ -709,7 +730,7 @@ func (s *Session) Checkpoints() []map[string]any {
 		if n[sn.Msg] == nil {
 			n[sn.Msg] = map[string]bool{}
 		}
-		n[sn.Msg][sn.Path] = true
+		n[sn.Msg][sn.Root+"/"+sn.Path] = true
 	}
 	out := []map[string]any{}
 	for _, m := range s.path(s.Head) {
@@ -740,6 +761,7 @@ func clip(s string, n int) string {
 type Bus struct {
 	mu   sync.Mutex
 	subs map[chan []byte]bool
+	taps []func(sid, typ string, data []byte)
 }
 
 func NewBus() *Bus { return &Bus{subs: map[chan []byte]bool{}} }
@@ -750,7 +772,21 @@ func (b *Bus) Subscribe() (<-chan []byte, func()) {
 	b.mu.Lock()
 	b.subs[c] = true
 	b.mu.Unlock()
-	return c, func() { b.mu.Lock(); delete(b.subs, c); b.mu.Unlock() }
+	return c, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.subs[c] {
+			delete(b.subs, c)
+			close(c)
+		}
+	}
+}
+
+// tap hears every event without counting as somebody who watches. f must not block.
+func (b *Bus) tap(f func(sid, typ string, data []byte)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.taps = append(b.taps, f)
 }
 
 func (b *Bus) Count() int { b.mu.Lock(); defer b.mu.Unlock(); return len(b.subs) }
@@ -763,6 +799,9 @@ func (b *Bus) Emit(sid, typ string, data any) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for _, f := range b.taps {
+		f(sid, typ, j)
+	}
 	for c := range b.subs {
 		select {
 		case c <- j:
@@ -851,6 +890,13 @@ type SendReq struct {
 	Agent       bool         `json:"agent"`
 	System      string       `json:"system"`
 	Choice      *Choice      `json:"choice"` // stored with the session when it differs
+	MaxSteps    int          `json:"max_steps"`
+	Wait        bool         `json:"wait"` // answer the request with the result
+
+	unattended bool        // nobody can approve anything
+	done       func(error) // hears how the run ended
+	skill      *Skill      // what a message such as /review started
+	args       string      // the text behind its name
 }
 
 type Reply struct {
@@ -860,6 +906,7 @@ type Reply struct {
 
 type pending struct {
 	sid  string
+	from string // the helper that asks
 	data any
 	ch   chan Reply
 }
@@ -870,23 +917,23 @@ type Runtime struct {
 	mu     sync.Mutex
 	runs   map[string]context.CancelFunc
 	pend   map[string]*pending
-	inbox  map[string][]string
+	inbox  map[string][]note
 	always map[string]bool // "sid tool" approved for this process lifetime
+
+	outcome map[string]string        // by helper: why its last run ended early
+	over    map[string]chan struct{} // by helper: closed when everything about the end of its run is settled
+	since   map[string]int64         // by session: when its run began
 }
 
 var errBusy = errors.New("session is busy")
 
 func NewRuntime(s *Server) *Runtime {
 	return &Runtime{srv: s, runs: map[string]context.CancelFunc{}, pend: map[string]*pending{},
-		inbox: map[string][]string{}, always: map[string]bool{}}
+		inbox: map[string][]note{}, always: map[string]bool{}, outcome: map[string]string{}, over: map[string]chan struct{}{}, since: map[string]int64{}}
 }
 
 func (rt *Runtime) NewSession(m Meta) (*Session, error) {
-	s, err := rt.srv.store().create(m)
-	if err == nil {
-		go rt.hook(context.Background(), "SessionStart", "", s, nil)
-	}
-	return s, err
+	return rt.srv.store().create(m)
 }
 
 func (rt *Runtime) Running(id string) bool {
@@ -902,7 +949,7 @@ func (rt *Runtime) Pending(sid string) (out []any) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	for _, p := range rt.pend {
-		if p.sid == sid {
+		if p.sid == sid || p.from == sid {
 			out = append(out, p.data)
 		}
 	}
@@ -914,14 +961,6 @@ func (rt *Runtime) Cancel(id string) {
 	defer rt.mu.Unlock()
 	if c := rt.runs[id]; c != nil {
 		c()
-	}
-}
-
-func (rt *Runtime) Post(sid, text string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if len(rt.inbox[sid]) < 20 {
-		rt.inbox[sid] = append(rt.inbox[sid], clip(text, 4000))
 	}
 }
 
@@ -941,7 +980,8 @@ func (rt *Runtime) Reply(id string, r Reply) error {
 func (rt *Runtime) wait(ctx context.Context, sid, typ string, data map[string]any) (Reply, error) {
 	id := randID(8)
 	data["id"], data["kind"] = id, typ
-	p := &pending{sid: sid, data: data, ch: make(chan Reply, 1)}
+	from, _ := data["from"].(string)
+	p := &pending{sid: sid, from: from, data: data, ch: make(chan Reply, 1)}
 	rt.mu.Lock()
 	rt.pend[id] = p
 	rt.mu.Unlock()
@@ -959,14 +999,14 @@ func (rt *Runtime) wait(ctx context.Context, sid, typ string, data map[string]an
 	}
 }
 
-func (rt *Runtime) start(sid string, fn func(ctx context.Context) error) error {
+func (rt *Runtime) start(sid string, done func(error), fn func(ctx context.Context) error) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.runs[sid] != nil {
 		return errBusy
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	rt.runs[sid] = cancel
+	rt.runs[sid], rt.since[sid] = cancel, time.Now().Unix()
 	rt.srv.bus.Emit(sid, "status", map[string]any{"running": true})
 	go func() {
 		var err error
@@ -977,13 +1017,24 @@ func (rt *Runtime) start(sid string, fn func(ctx context.Context) error) error {
 			cancel()
 			rt.mu.Lock()
 			delete(rt.runs, sid)
+			delete(rt.since, sid)
 			rt.mu.Unlock()
 			st := map[string]any{"running": false}
 			if err != nil && !errors.Is(err, context.Canceled) {
 				st["error"] = redact(err.Error())
+				if _, ok := errors.AsType[stepLimit](err); ok {
+					st["code"] = "steps"
+				}
+				if _, ok := errors.AsType[refusal](err); ok {
+					st["code"] = "refused" // the message was not stored; the page gives it back
+				}
 				logger.Warn("run stopped", "error", err)
 			}
 			rt.srv.bus.Emit(sid, "status", st)
+			if done != nil {
+				done(err)
+			}
+			rt.srv.store().prune()
 		}()
 		err = fn(ctx)
 	}()
@@ -996,7 +1047,9 @@ func (rt *Runtime) add(sid string, m *Msg) error {
 	if err := rt.srv.store().append(sid, rec{T: "msg", Msg: m}); err != nil {
 		return err
 	}
-	rt.srv.bus.Emit(sid, "msg", m)
+	shown := *m
+	shown.Replay = nil // the page has no use for it
+	rt.srv.bus.Emit(sid, "msg", &shown)
 	return nil
 }
 
@@ -1004,6 +1057,19 @@ func (rt *Runtime) Send(sid string, in SendReq) error {
 	s, err := rt.srv.store().Load(sid)
 	if err != nil {
 		return err
+	}
+	if s.Job != nil {
+		return rt.employ(s, in, in.done)
+	}
+	return rt.send(s, in)
+}
+
+func (rt *Runtime) send(s *Session, in SendReq) error {
+	sid := s.ID
+	if s.Job != nil && s.Job.Base != "" {
+		if _, err := os.Stat(s.Root); err != nil {
+			return errors.New("this agent's copy of the project is gone; start a new agent")
+		}
 	}
 	parent := s.Head
 	if in.Parent != nil {
@@ -1030,7 +1096,7 @@ func (rt *Runtime) Send(sid string, in SendReq) error {
 	case strings.TrimSpace(in.Content) == "" && len(in.Attachments) == 0:
 		return errors.New("empty message")
 	}
-	return rt.start(sid, func(ctx context.Context) error {
+	return rt.start(sid, in.done, func(ctx context.Context) error {
 		if in.Choice != nil && *in.Choice != s.Choice {
 			s.Choice = *in.Choice
 			if err := rt.srv.store().Update(sid, func(m *Meta) { m.Choice = *in.Choice }); err != nil {
@@ -1039,6 +1105,12 @@ func (rt *Runtime) Send(sid string, in SendReq) error {
 		}
 		if old != nil {
 			return rt.extend(ctx, sid, s, old, in)
+		}
+		if strings.TrimSpace(in.Content) == "/compact" && !in.Regenerate {
+			return rt.compact(ctx, sid)
+		}
+		if err := rt.enrich(ctx, s, parent, &in); err != nil {
+			return err
 		}
 		r := rt.newRun(s, in)
 		r.turn = parent
@@ -1066,10 +1138,110 @@ func (rt *Runtime) Send(sid string, in SendReq) error {
 				return err
 			}
 		}
-		err := r.loop(ctx)
-		rt.hook(context.WithoutCancel(ctx), "Stop", "", s, nil)
-		return err
+		var err error
+		event := onStop
+		if s.Job != nil {
+			event = onAgent
+		}
+		alone := in.skill != nil && in.skill.Fork
+		for again := 0; ; {
+			if alone {
+				err = r.alone(ctx, s, *in.skill, in.args)
+			} else {
+				err = r.loop(ctx)
+			}
+			alone = false
+			if err == nil && in.unattended { // nobody sends the next message, so hear the helpers now
+				err = rt.restAll(ctx, sid)
+			}
+			if err == nil && rt.news(sid) { // something was said meanwhile
+				continue
+			}
+			hearing := ctx
+			if err != nil { // a hook may still want to know that the run is over
+				hearing = context.WithoutCancel(ctx)
+			}
+			v := rt.hook(hearing, event, "", s, map[string]any{"stop_hook_active": again > 0, "agent_id": sid})
+			if err == nil && v.Block == "" && rt.news(sid) {
+				continue
+			}
+			if err != nil || v.Block == "" {
+				return err
+			}
+			if again++; again > 3 {
+				r.notice("A Stop hook still objects after three more rounds: " + v.Block)
+				return nil
+			}
+			now, err := rt.srv.store().Load(sid)
+			if err != nil {
+				return err
+			}
+			m := &Msg{Parent: now.Head, Role: "user", Name: "hook", Auto: true, Content: v.Block}
+			r.stamp(m)
+			if err := rt.add(sid, m); err != nil {
+				return err
+			}
+		}
 	})
+}
+
+// refusal is why a message was not taken.
+type refusal string
+
+func (e refusal) Error() string { return string(e) }
+
+// enrich runs the hooks for a new message and adds what they and a skill behind its name have to say.
+func (rt *Runtime) enrich(ctx context.Context, s *Session, parent string, in *SendReq) error {
+	if s.Job != nil { // its words come from another session, whose message went through this already
+		return nil
+	}
+	if in.Regenerate { // the message holds everything already, but the skill has to be started again
+		m := s.find(parent)
+		again := SendReq{Content: m.Content}
+		if m.Role != "user" {
+			return nil
+		}
+		err := rt.slash(ctx, s, &again)
+		in.skill, in.args, in.Agent = again.skill, again.args, in.Agent || again.Agent
+		return err
+	}
+	note := ""
+	if len(s.Msgs) == 0 {
+		for _, f := range rt.srv.hookFiles(s.Root) {
+			if !f.Trusted {
+				rt.srv.bus.Emit(s.ID, "notice", map[string]string{"text": "This project brings hooks in " + f.Path + " that you have not allowed yet, so they do not run."})
+			}
+		}
+		note = rt.hook(ctx, onStart, "", s, map[string]any{"source": "startup"}).Note
+	}
+	v := rt.hook(ctx, onPrompt, "", s, map[string]any{"prompt": in.Content})
+	if v.Block != "" {
+		return refusal("a hook refused the message: " + v.Block)
+	}
+	if err := rt.slash(ctx, s, in); err != nil {
+		return refusal(err.Error())
+	}
+	if note = strings.TrimSpace(note + "\n" + v.Note); note != "" {
+		in.Attachments = append(slices.Clone(in.Attachments), Attachment{Type: "text", Name: "hooks", Data: note})
+	}
+	return nil
+}
+
+// alone answers with what a skill found out in a context of its own.
+func (r *run) alone(ctx context.Context, s *Session, k Skill, args string) error {
+	if err := r.prepare(ctx); err != nil {
+		return err
+	}
+	text, err := r.forkSkill(ctx, s, k, args)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("the skill gave no answer")
+	}
+	m := &Msg{Parent: r.turn, Role: "assistant", Content: text}
+	r.stamp(m)
+	return r.rt.add(r.sid, m)
 }
 
 // title names a new chat after its first message, or after the first file when there is no text.
@@ -1087,295 +1259,6 @@ func (in SendReq) title() string {
 		text = text[:cut] + "…"
 	}
 	return text
-}
-
-// Memory loads AGENTS.md (user, then project) plus auto-memory.
-func (rt *Runtime) Memory(root string) string {
-	var b strings.Builder
-	files := []string{filepath.Join(rt.srv.home, "AGENTS.md")}
-	for _, n := range []string{"AGENTS.md"} {
-		if data, err := readFile(root, n); err == nil {
-			fmt.Fprintf(&b, "## %s\n%s\n", n, data)
-		}
-	}
-	for _, f := range append(files, rt.srv.store().MemoryPath()) {
-		if data, err := os.ReadFile(f); err == nil && len(data) > 0 {
-			fmt.Fprintf(&b, "## %s\n%s\n", filepath.Base(f), data)
-		}
-	}
-	return redact(b.String())
-}
-
-func (r *run) tools(s *Session, allow []string) []ToolDef {
-	if !r.agent {
-		return nil
-	}
-	all := append(append([]ToolDef{}, builtinTools...), r.rt.srv.mcp.Tools()...)
-	out := all[:0]
-	for _, t := range all {
-		n := t.Function.Name
-		if len(allow) > 0 && !slices.Contains(allow, n) {
-			continue
-		}
-		if s.Mode == "plan" && !readOnly[n] {
-			continue
-		}
-		out = append(out, t)
-	}
-	return out
-}
-
-var (
-	tagCall   = regexp.MustCompile(`(?s)<tool_call>\s*(.*?)\s*</tool_call>`)
-	fenceCall = regexp.MustCompile("(?s)^```(?:json|tool_call)?\\s*(\\{.*\\})\\s*```$")
-)
-
-// textCalls recovers tool calls a model wrote as text. Only explicit tags or a message that is
-// nothing but one JSON object count, so quoted examples in prose never execute.
-func textCalls(content string, known []ToolDef) []ToolCall {
-	c := strings.TrimSpace(content)
-	var raw []string
-	for _, m := range tagCall.FindAllStringSubmatch(c, -1) {
-		raw = append(raw, m[1])
-	}
-	if raw == nil {
-		if m := fenceCall.FindStringSubmatch(c); m != nil {
-			raw = []string{m[1]}
-		} else if strings.HasPrefix(c, "{") && strings.HasSuffix(c, "}") {
-			raw = []string{c}
-		}
-	}
-	var out []ToolCall
-	for _, j := range raw {
-		var v struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		}
-		if json.Unmarshal([]byte(j), &v) != nil || v.Arguments == nil ||
-			!slices.ContainsFunc(known, func(t ToolDef) bool { return t.Function.Name == v.Name }) {
-			continue
-		}
-		tc := ToolCall{ID: "call_" + randID(4), Type: "function"}
-		tc.Function.Name, tc.Function.Arguments = v.Name, string(v.Arguments)
-		out = append(out, tc)
-	}
-	return out
-}
-
-// call runs the permission gate, hooks and the tool. Errors become tool results for the model.
-func (r *run) call(ctx context.Context, s *Session, c ToolCall) *Msg {
-	rt := r.rt
-	name := c.Function.Name
-	out := &Msg{}
-	fail := func(err error) *Msg { out.Content = "error: " + err.Error(); return out }
-	if ctx.Err() != nil {
-		return fail(errors.New("cancelled by user"))
-	}
-	var a Args
-	mcpTool := strings.HasPrefix(name, "mcp__")
-	if err := json.Unmarshal([]byte(c.Function.Arguments), &a); err != nil && !mcpTool {
-		return fail(fmt.Errorf("arguments are not valid JSON: %w", err))
-	}
-	if !slices.ContainsFunc(r.tools(s, nil), func(t ToolDef) bool { return t.Function.Name == name }) {
-		return fail(fmt.Errorf("tool %q is not available in %s mode", name, s.Mode))
-	}
-	var paths []string
-	var rel string
-	switch name {
-	case "read", "write", "edit", "multi_edit":
-		p, err := relPath(s.Root, a.Path)
-		if err != nil {
-			return fail(err)
-		}
-		real, err := realRel(s.Root, p)
-		if err != nil {
-			return fail(err)
-		}
-		rel, paths = real, []string{p, real}
-	}
-	cmd := ""
-	if name == "shell" {
-		cmd = a.Command
-	}
-	decision, why := decide(rt.srv.cfg, s.Mode, name, paths, cmd)
-	if decision == Deny {
-		return fail(errors.New("denied: " + why))
-	}
-	var preview, before, next string
-	exists := false
-	if name == "write" || name == "edit" || name == "multi_edit" {
-		b, err := readFile(s.Root, rel)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fail(err)
-		}
-		exists, before = err == nil, string(b)
-		if next, err = planEdit(name, a, before); err != nil {
-			return fail(err)
-		}
-		preview = redact(unified(rel, before, next))
-	}
-	rt.mu.Lock()
-	approved := rt.always[r.sid+" "+name]
-	rt.mu.Unlock()
-	if decision == Ask && !approved {
-		rep, err := rt.wait(ctx, r.sid, "approval", map[string]any{"tool": name, "args": redact(c.Function.Arguments), "diff": preview})
-		if err != nil {
-			return fail(errors.New("cancelled by user"))
-		}
-		if !rep.Allow {
-			return fail(errors.New("the user denied this call"))
-		}
-		if rep.Always {
-			rt.mu.Lock()
-			rt.always[r.sid+" "+name] = true
-			rt.mu.Unlock()
-		}
-	}
-	if reason := rt.hook(ctx, "PreToolUse", name, s, map[string]any{"tool_input": json.RawMessage(c.Function.Arguments)}); reason != "" {
-		return fail(errors.New("blocked by PreToolUse hook: " + reason))
-	}
-	emit := func(t string) { rt.srv.bus.Emit(r.sid, "term", map[string]string{"text": redact(t)}) }
-	rt.srv.bus.Emit(r.sid, "tool", map[string]any{"name": name, "args": redact(clip(c.Function.Arguments, 200))})
-	var text string
-	var err error
-	switch name {
-	case "read":
-		var b []byte
-		if b, err = readFile(s.Root, rel); err == nil {
-			text = numbered(string(b), a.Offset, a.Limit)
-		}
-	case "write", "edit", "multi_edit":
-		// the file may have changed while the approval was open
-		cur, e := readFile(s.Root, rel)
-		if (e == nil) != exists || string(cur) != before {
-			return fail(errors.New("file changed while waiting for approval; read it again"))
-		}
-		if err = rt.srv.store().Snapshot(r.sid, r.turn, s.Root, rel); err == nil {
-			if err = writeFile(s.Root, rel, []byte(next)); err == nil {
-				text, out.Diff = "ok: "+rel+" updated", preview
-				rt.srv.bus.Emit(r.sid, "diff", nil)
-			}
-		}
-	case "glob":
-		text, err = globFiles(ctx, rt.srv.cfg, s.Root, a.Pattern)
-	case "grep":
-		text, err = grepFiles(ctx, rt.srv.cfg, s.Root, a.Pattern, a.Include)
-	case "shell":
-		emit("$ " + a.Command + "\n")
-		if a.Background {
-			var id string
-			id, err = rt.procs.Start(s.Root, a.Command, a.Shell, emit)
-			text = "started background process " + id
-		} else {
-			t := time.Duration(a.Timeout) * time.Second
-			if t <= 0 {
-				t = 2 * time.Minute
-			}
-			text, err = rt.procs.Run(ctx, s.Root, a.Command, a.Shell, min(t, 10*time.Minute), emit)
-		}
-		rt.srv.bus.Emit(r.sid, "diff", nil)
-	case "proc":
-		var p *proc
-		if p, err = rt.procs.get(a.ID); err == nil {
-			if a.Kill {
-				err = rt.procs.Kill(a.ID)
-			}
-			text = p.out.String()
-		}
-	case "web_fetch":
-		text, err = webFetch(ctx, a.URL)
-	case "todo":
-		if err = rt.setTodos(r.sid, a.Todos); err == nil {
-			text = "ok"
-		}
-	case "ask_user":
-		var rep Reply
-		rep, err = rt.wait(ctx, r.sid, "ask", map[string]any{"question": a.Question, "options": a.Options})
-		text = rep.Text
-	case "remember":
-		if err = rt.srv.store().addNote(clip(a.Note, 1900), false); err == nil {
-			text = "saved"
-		}
-	case "skill":
-		text, err = skillBody(rt.srv.home, s.Root, a.Name)
-	case "task":
-		text, err = r.subagent(ctx, s, a)
-	default:
-		var images []Attachment
-		text, images, err = rt.srv.mcp.Call(ctx, name, json.RawMessage(c.Function.Arguments))
-		out.Attachments = images
-	}
-	if err != nil {
-		text += "\nerror: " + err.Error()
-	}
-	out.Content = clip(redact(text), min(64<<10, max(2000, r.info.budget()))) // about 1/4 of the context
-	rt.hook(ctx, "PostToolUse", name, s, map[string]any{"tool_response": out.Content})
-	return out
-}
-
-// subagent runs an isolated loop (optionally forked from the parent context) with a tool allowlist.
-func (r *run) subagent(ctx context.Context, s *Session, a Args) (string, error) {
-	rt := r.rt
-	allow := a.Tools
-	if len(allow) == 0 {
-		allow = []string{"read", "glob", "grep"}
-	}
-	allow = slices.DeleteFunc(allow, func(n string) bool { return n == "task" }) // no recursion
-	sub := *r
-	sub.agent, sub.ultra = true, nil
-	tools := sub.tools(s, allow)
-	id := randID(4)
-	lane := func(state, text string) {
-		rt.srv.bus.Emit(r.sid, "agent", map[string]string{"id": id, "name": a.Description, "state": state, "text": redact(text)})
-	}
-	var msgs []map[string]any
-	if a.Fork {
-		p := s.path(s.Head)
-		if len(p) > 0 && len(p[len(p)-1].Calls) > 0 {
-			p = p[:len(p)-1]
-		}
-		req, err := sub.assemble(s, p, tools, 1)
-		if err != nil {
-			return "", err
-		}
-		msgs = req.Msgs[1:] // it gets a system message of its own
-	}
-	msgs = append([]map[string]any{{"role": "system", "content": sub.system(s, tools, r.info.budget()) + "\nYou are a subagent. Finish the task and reply with the result."}}, msgs...)
-	msgs = append(msgs, map[string]any{"role": "user", "content": a.Prompt})
-	lane("start", a.Prompt)
-	defer rt.hook(context.WithoutCancel(ctx), "SubagentStop", "", s, map[string]any{"agent_id": id})
-	for step := 0; step < 10; step++ {
-		m, err := rt.complete(ctx, request{up: r.up, info: r.info, model: r.model, effort: r.effort, msgs: msgs, tools: tools,
-			params: r.in.Params, onDelta: func(t, _ string) { lane("delta", t) }})
-		if err != nil {
-			lane("error", err.Error())
-			return "", err
-		}
-		asText := false
-		if len(m.Calls) == 0 {
-			m.Calls = textCalls(m.Content, tools)
-			asText = m.Calls != nil
-		}
-		if len(m.Calls) == 0 {
-			lane("done", m.Content)
-			return m.Content, nil
-		}
-		m.ID, m.TextCalls = "a"+randID(4), asText
-		turn := []*Msg{m}
-		for _, c := range m.Calls {
-			if !slices.ContainsFunc(tools, func(t ToolDef) bool { return t.Function.Name == c.Function.Name }) {
-				turn = append(turn, &Msg{Role: "tool", CallID: c.ID, Name: c.Function.Name, Content: "error: tool not allowed for this subagent"})
-				continue
-			}
-			lane("tool", c.Function.Name)
-			res := sub.call(ctx, s, c)
-			res.Role, res.CallID, res.Name = "tool", c.ID, c.Function.Name
-			turn = append(turn, res)
-		}
-		msgs = append(msgs, wire(turn, senses{})...)
-	}
-	lane("error", "step limit")
-	return "", errors.New("subagent hit its step limit")
 }
 
 func decodeImage(mime, b64 string) (Attachment, bool) {

@@ -31,12 +31,41 @@ type Endpoint struct {
 	Name    string  `json:"name"`
 	URL     string  `json:"url"`
 	Kind    string  `json:"kind,omitempty"`     // empty: found out on first contact
-	Key     string  `json:"key,omitempty"`      // the key itself, or env:NAME
+	Key     string  `json:"key,omitempty"`      // vault:… or env:NAME, never the key itself
+	Auth    string  `json:"auth,omitempty"`     // bearer: for Anthropic-style servers that want it instead of x-api-key
+	Default string  `json:"default,omitempty"`  // model used until another one is picked
 	NCtx    int     `json:"n_ctx,omitempty"`    // for servers that do not report one
 	Vision  *bool   `json:"vision,omitempty"`   // likewise
 	RateIn  float64 `json:"rate_in,omitempty"`  // price of a million prompt tokens
 	RateOut float64 `json:"rate_out,omitempty"` // price of a million generated tokens
 	Fixed   bool    `json:"fixed,omitempty"`    // comes from settings.json
+
+	Models map[string]ModelSetup `json:"models,omitempty"` // what the user knows better than the server
+}
+
+// ModelSetup corrects what a server says, or fails to say, about one model.
+type ModelSetup struct {
+	NCtx      int      `json:"n_ctx,omitempty"`
+	MaxOut    int      `json:"max_out,omitempty"`
+	Tools     *bool    `json:"tools,omitempty"`
+	Vision    *bool    `json:"vision,omitempty"`
+	Reasoning *bool    `json:"reasoning,omitempty"`
+	Cache     *bool    `json:"prompt_cache,omitempty"`
+	RateIn    *float64 `json:"rate_in,omitempty"`
+	RateOut   *float64 `json:"rate_out,omitempty"`
+	RateCache *float64 `json:"rate_cache,omitempty"` // prompt tokens read from the server's cache
+}
+
+func (m ModelSetup) check() error {
+	for _, r := range []*float64{m.RateIn, m.RateOut, m.RateCache} {
+		if r != nil && !(*r >= 0 && *r < 1e6) {
+			return errors.New("prices cannot be negative")
+		}
+	}
+	if m.NCtx < 0 || m.NCtx > 1<<24 || m.MaxOut < 0 || m.MaxOut > 1<<24 {
+		return errors.New("token limits cannot be negative")
+	}
+	return nil
 }
 
 type endpointFile struct {
@@ -53,17 +82,22 @@ type Endpoints struct {
 	fixed []Endpoint
 	pool  map[string]*Upstream
 	own   *Upstream // the entry for localID, set once
+	vault *Vault
 }
 
-func newEndpoints(home string, cfg *Config) (*Endpoints, error) {
-	e := &Endpoints{path: filepath.Join(home, "endpoints.json"), pool: map[string]*Upstream{}}
+func newEndpoints(home string, cfg *Config, vault *Vault) (*Endpoints, error) {
+	e := &Endpoints{path: filepath.Join(home, "endpoints.json"), pool: map[string]*Upstream{}, vault: vault}
 	if err := readDoc(e.path, &e.doc); err != nil {
 		return nil, err
 	}
 	for i, p := range cfg.Presets {
 		e.fixed = append(e.fixed, Endpoint{ID: fmt.Sprintf("preset-%d", i+1), Name: p.Name, URL: p.URL, Key: p.Key, Fixed: true})
 	}
-	up, err := NewUpstream(cfg.Upstream, cfg.APIKey)
+	key, err := resolveKey(cfg.APIKey)
+	if err != nil {
+		return nil, fmt.Errorf("settings.json, api_key: %w", err)
+	}
+	up, err := NewUpstream(cfg.Upstream, key)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +107,38 @@ func newEndpoints(home string, cfg *Config) (*Endpoints, error) {
 		noteSecret(x.Key)
 	}
 	noteSecret(cfg.APIKey)
+	e.migrate()
 	return e, nil
+}
+
+// migrate moves keys that earlier versions kept in endpoints.json into the vault. Without a place for them they
+// stay and keep working; the page asks for a passphrase.
+func (e *Endpoints) migrate() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	moved := false
+	for i, x := range e.doc.Items {
+		if !plainKey(x.Key) {
+			continue
+		}
+		ref, err := e.vault.protect(x.ID, x.Key)
+		if err != nil {
+			logger.Warn("a key is still in endpoints.json", "server", x.ID, "error", err)
+			return
+		}
+		e.doc.Items[i].Key, moved = ref, true
+		e.drop(x.ID)
+	}
+	if moved {
+		if err := e.save(); err != nil {
+			logger.Warn("endpoints.json could not be rewritten without its keys", "error", err)
+		}
+	}
+}
+
+// plainKey reports a stored key that is not a reference.
+func plainKey(k string) bool {
+	return k != "" && !envRef.MatchString(k) && !strings.HasPrefix(k, vaultRef)
 }
 
 func (e *Endpoints) local() *Upstream { return e.own }
@@ -115,7 +180,7 @@ func (e *Endpoints) get(id string) (*Upstream, error) {
 	if !ok {
 		return nil, errors.New("this chat used a server that is no longer set up; pick a model from another one")
 	}
-	key, err := resolveKey(x.Key)
+	key, err := e.vault.reveal(x.ID, x.Key)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", x.Name, err)
 	}
@@ -123,16 +188,31 @@ func (e *Endpoints) get(id string) (*Upstream, error) {
 	if err != nil {
 		return nil, err
 	}
-	u.kind, u.ep = x.Kind, x
+	u.kind, u.ep, u.routed = x.Kind, x, x.Default
 	e.pool[id] = u
 	return u, nil
 }
 
+// pick understands "model", "server:model" and "server:", with the server's id or name.
+func (e *Endpoints) pick(spec string) (id, model string, err error) {
+	for _, x := range e.list() {
+		for _, n := range []string{x.ID, x.Name} {
+			if len(spec) > len(n) && spec[len(n)] == ':' && strings.EqualFold(spec[:len(n)], n) {
+				return x.ID, spec[len(n)+1:], nil
+			}
+		}
+	}
+	return "", spec, nil // some model names have a colon of their own
+}
+
 var envRef = regexp.MustCompile(`^env:([A-Za-z_][A-Za-z0-9_]*)$`)
 
-// resolveKey turns env:NAME into the variable's value, so the file need not hold the key.
+// resolveKey turns env:NAME or $NAME into the variable's value, so the file need not hold the key.
 func resolveKey(key string) (string, error) {
 	m := envRef.FindStringSubmatch(key)
+	if m == nil {
+		m = dollarRef.FindStringSubmatch(key)
+	}
 	if m == nil {
 		return key, nil
 	}
@@ -149,6 +229,8 @@ func maskKey(key string) string {
 	switch {
 	case key == "" || envRef.MatchString(key):
 		return key
+	case strings.HasPrefix(key, vaultRef):
+		return "••••" + key[len(vaultRef):]
 	case len(key) < 12:
 		return "••••"
 	}
@@ -170,6 +252,7 @@ type EndpointView struct {
 	Active bool `json:"active"`
 	Local  bool `json:"local"` // runs on this computer
 	HasKey bool `json:"has_key"`
+	Plain  bool `json:"plain_key,omitempty"` // still in the file, because there is no key store
 }
 
 func (e *Endpoints) list() []EndpointView {
@@ -179,8 +262,9 @@ func (e *Endpoints) list() []EndpointView {
 	out := []EndpointView{{Endpoint: Endpoint{ID: localID, Name: "Local", URL: e.own.URL()}, Local: isLocalHost(e.own.host())}}
 	for _, x := range append(slices.Clone(e.doc.Items), e.fixed...) {
 		p, err := url.Parse(x.URL)
+		plain := plainKey(x.Key) && !x.Fixed
 		x.HideKey()
-		out = append(out, EndpointView{Endpoint: x, Local: err == nil && isLocalHost(p.Hostname()), HasKey: x.Key != ""})
+		out = append(out, EndpointView{Endpoint: x, Local: err == nil && isLocalHost(p.Hostname()), HasKey: x.Key != "", Plain: plain})
 	}
 	for i := range out {
 		out[i].Active = out[i].ID == active
@@ -212,7 +296,18 @@ func (x *Endpoint) check() error {
 		return errors.New("give the server a name of up to 60 characters")
 	}
 	if !validKind(x.Kind) {
-		return errors.New("kind must be llama.cpp, ollama or openai")
+		return errors.New("kind must be " + strings.Join(kinds, ", "))
+	}
+	if x.Auth != "" && x.Auth != "bearer" {
+		return errors.New("auth must be empty or bearer")
+	}
+	if len(x.Models) > 500 || len(x.Default) > 300 {
+		return errors.New("too many model settings")
+	}
+	for id, m := range x.Models {
+		if err := m.check(); err != nil {
+			return fmt.Errorf("%s: %w", id, err)
+		}
 	}
 	if x.RateIn < 0 || x.RateOut < 0 || math.IsNaN(x.RateIn+x.RateOut) || x.NCtx < 0 || x.NCtx > 1<<24 {
 		return errors.New("prices and context size cannot be negative")
@@ -220,9 +315,11 @@ func (x *Endpoint) check() error {
 	if _, err := NewUpstream(x.URL, ""); err != nil {
 		return err
 	}
-	if p, _ := url.Parse(x.URL); p.User != nil {
+	p, _ := url.Parse(x.URL)
+	if p.User != nil {
 		return errors.New("put the credentials in the key field, not in the address")
 	}
+	x.Kind = cmp.Or(x.Kind, kindOf(p))
 	return nil
 }
 
@@ -248,10 +345,20 @@ func (e *Endpoints) replace(items []Endpoint) error {
 		if !endpointID.MatchString(x.ID) || slices.ContainsFunc(next, func(o Endpoint) bool { return o.ID == x.ID }) {
 			x.ID = "ep-" + randID(4)
 		}
+		if strings.HasPrefix(x.Key, vaultRef) || envRef.MatchString(x.Key) && !usualKey(x) {
+			x.Key = "" // it belongs to another computer, or a file from somewhere else wants a variable of this one
+		}
 		for _, o := range e.doc.Items {
 			if x.Key == "" && o.ID == x.ID && hostOf(o.URL) == hostOf(x.URL) {
 				x.Key = o.Key
 			}
+		}
+		if plainKey(x.Key) { // someone wrote it in by hand
+			ref, err := e.vault.protect(x.ID, x.Key)
+			if err != nil {
+				return fmt.Errorf("server %q: %w", x.Name, err)
+			}
+			x.Key = ref
 		}
 		next = append(next, x)
 	}
@@ -276,6 +383,7 @@ func (e *Endpoints) clear() {
 	defer e.mu.Unlock()
 	for _, x := range e.doc.Items {
 		e.drop(x.ID)
+		e.vault.drop(x.ID)
 	}
 	e.doc = endpointFile{}
 }
@@ -297,11 +405,21 @@ func (e *Endpoints) put(x Endpoint) (string, error) {
 			return "", errors.New("enter the key again when you change the address")
 		}
 		x.Key = old.Key
+	} else if strings.HasPrefix(x.Key, vaultRef) {
+		return "", errors.New("enter the key itself")
 	}
-	noteSecret(x.Key)
-	before := slices.Clone(e.doc.Items)
 	if at < 0 {
 		x.ID = "ep-" + randID(4)
+	}
+	if plainKey(x.Key) && (at < 0 || x.Key != e.doc.Items[at].Key) {
+		ref, err := e.vault.protect(x.ID, x.Key)
+		if err != nil {
+			return "", err
+		}
+		x.Key = ref
+	}
+	before := slices.Clone(e.doc.Items)
+	if at < 0 {
 		e.doc.Items = append(e.doc.Items, x)
 	} else {
 		e.doc.Items[at] = x
@@ -329,12 +447,18 @@ func (e *Endpoints) remove(id string) error {
 	if at < 0 {
 		return errors.New("only servers added here can be removed")
 	}
+	before := e.doc
 	e.doc.Items = slices.Delete(slices.Clone(e.doc.Items), at, at+1)
 	if e.doc.Active == id {
 		e.doc.Active = ""
 	}
+	if err := e.save(); err != nil {
+		e.doc = before
+		return err
+	}
 	e.drop(id)
-	return e.save()
+	e.vault.drop(id)
+	return nil
 }
 
 // drop closes a connection so the next use starts with the new settings. It needs the lock.
@@ -551,9 +675,27 @@ func (n *listLen) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// rates are the prices of a million tokens: what the user entered for the model, for the server, or what the
+// server itself lists. A cached prompt token costs the full price unless someone says otherwise.
+func (u *Upstream) rates(model string) (in, out, cached float64) {
+	listed := find(u.last().Models, model)
+	in, out, cached = cmp.Or(u.ep.RateIn, listed.RateIn), cmp.Or(u.ep.RateOut, listed.RateOut), listed.RateCache
+	m := u.ep.Models[model]
+	for _, r := range []struct{ to, from *float64 }{{&in, m.RateIn}, {&out, m.RateOut}, {&cached, m.RateCache}} {
+		if r.from != nil {
+			*r.to = *r.from
+		}
+	}
+	if cached == 0 && m.RateCache == nil {
+		cached = in
+	}
+	return
+}
+
 // price is what a reply cost, zero without a rate.
-func (u *Upstream) price(s *Stats) float64 {
-	return (float64(s.PromptN+s.CacheN)*u.ep.RateIn + float64(s.GenN)*u.ep.RateOut) / 1e6
+func (u *Upstream) price(model string, s *Stats) float64 {
+	in, out, cached := u.rates(model)
+	return (float64(s.PromptN)*in + float64(s.CacheN)*cached + float64(s.GenN)*out) / 1e6
 }
 
 // ---- getting a model ready ----
@@ -597,7 +739,7 @@ func (u *Upstream) ready(ctx context.Context, model string, note func(string)) (
 		return info, nil
 	}
 	e := find(info.Models, model)
-	if e.ID == "" && info.Kind != kindOpenAI {
+	if e.ID == "" && !remoteKind(info.Kind) {
 		return info, fmt.Errorf("%s is not on this server; pick another model", shortModel(model))
 	}
 	if info.Caps.Load && !e.inMemory() {

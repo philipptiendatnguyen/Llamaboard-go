@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Llamaboard-go remote</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="remote.css">
+<script type="module" src="remote.js"></script>
+</head>
+<body>
+<header>
+  <button id="back" type="button" aria-label="All sessions" hidden>‹</button>
+  <h1 id="title">Sessions</h1>
+  <button id="stop" type="button" hidden>Stop</button>
+</header>
+<p id="state" role="status">Connecting…</p>
+<main id="main"></main>
+<section id="asks" aria-label="Waiting for you" aria-live="polite"></section>
+<form id="say" hidden>
+  <textarea id="text" rows="1" placeholder="Steer this session" aria-label="Message" enterkeyhint="send"></textarea>
+  <button class="primary">Send</button>
+</form>
+</body>
+</html>

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { md, blocks, splitThink, plain } from '../web/md.js';
 import { Highlighter, esc } from '../web/code.js';
 import * as stats from '../web/stats.js';
+import { rowsOf, deeds, deed, holds } from '../web/work.js';
 
 // ---- a document just big enough for LiveText: nodes are strings, a code block has a list of lines ----
 class Node {
@@ -161,6 +162,27 @@ test('numbers', () => {
   const r = new stats.Ring(3);
   [1, 2, 3, 4].forEach(v => r.push(v));
   assert.deepEqual([r.get(0), r.get(1), r.get(2), r.max()], [2, 3, 4, 4]);
+});
+
+test('tool calls fold into one row between the prose', () => {
+  const call = (id, name, args) => ({ id, function: { name, arguments: JSON.stringify(args) } }), tool = (id, call_id, content, diff) => ({ id, role: 'tool', call_id, name: 'x', content, diff });
+  const path = [{ id: 'u', role: 'user', content: 'fix it' }, { id: 'a', role: 'assistant', content: 'I look first.', calls: [call('1', 'grep', { pattern: 'x' }), call('2', 'read', { path: 'a.go' })] },
+    tool('t1', '1', 'a.go:1'), tool('t2', '2', 'text'), { id: 'b', role: 'assistant', content: '', reasoning: 'hm', calls: [call('3', 'write', { path: 'b.go' }), call('4', 'shell', { command: 'go test' })] },
+    tool('t3', '3', 'ok: b.go created', '--- a/b.go\n+++ b/b.go\n@@ -0,0 +1,2 @@\n+++x\n+y\n-z\n'), tool('t4', '4', 'error: exit 1'), { id: 'c', role: 'assistant', content: 'Done.' }, { id: 'v', role: 'user', content: 'thanks' }];
+  const rows = rowsOf(path);
+  assert.deepEqual(rows.map(r => r.key), ['u', 'a', 'a:', 'c', 'v']);
+  assert.deepEqual(rows[2].steps.map(s => s.result?.id || s.m?.id), ['t1', 't2', 'b', 't3', 't4']);
+  assert.deepEqual(deeds(rows[2].steps), { add: 2, del: 1, failed: 1, text: 'Searched code, read a file, created a file, ran a command' });
+  assert.deepEqual(deed(rows[2].steps[4]), { verb: 'Ran', about: 'go test', failed: true, add: 0, del: 0 });
+  assert.equal(deed({ call: call('5', 'mcp__docs__find_page', { query: 'q' }) }).verb, 'docs: find_page');
+  assert.ok(holds(rows[2], 't3') && holds(rows[2], 'b') && !holds(rows[2], 'c'));
+  assert.deepEqual(rowsOf([tool('t', '9', 'lost')])[0].steps.length, 1); // its call is not on this branch
+  assert.deepEqual([0, 67e3, 3723e3].map(stats.clock), ['0:00', '1:07', '1:02:03']);
+});
+
+test('the line of speeds', () => {
+  assert.equal(stats.spark([5]), '');
+  assert.equal(stats.spark([5, 10, 0]), 'M0.0 10.0L50.0 1.0L100.0 19.0');
 });
 
 test('fuzzy search', () => {

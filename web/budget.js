@@ -1,8 +1,8 @@
 // What the next reply may use, worked out by the app for this chat and for what is in the message box right now.
+import { draft } from './composer.js';
 import { state, sid, api, on, tell, later } from './core.js';
 import { pref } from './prefs.js';
 import { choice } from './picker.js';
-import { draft } from './composer.js';
 
 let turn = 0;
 async function ask() {

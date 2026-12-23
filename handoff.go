@@ -105,8 +105,12 @@ type assembleIn struct {
 	lacks  senses
 }
 
-// senses names the kinds of attachment a model cannot take.
-type senses struct{ sight, hearing bool }
+// senses names the kinds of attachment a model cannot take, and as server/model whose own reasoning it may see again.
+type senses struct {
+	sight, hearing bool
+	calls          bool // earlier tool calls have to be told in words
+	replay         string
+}
 
 // assembled is a finished request with an account of what was left out.
 type assembled struct {
@@ -283,26 +287,28 @@ func tidy(msgs []*Msg) (out []*Msg, repeats bool) {
 	return out, repeats
 }
 
-// trimTurn makes one long turn fit: its oldest steps move to the ledger, then the longest tool output is cut.
+// trimTurn makes one long turn fit: its oldest steps move to the ledger, then the longest tool output is cut. Like
+// turns, steps go several at once, so that the server can reuse its cache for the steps that follow.
 func trimTurn(turn []*Msg, room int, c counter) (keep, moved []*Msg) {
-	keep = slices.Clone(turn)
+	after := func(i int) int { // the end of the step that starts at i
+		for i++; i < len(turn) && turn[i].Role == "tool"; i++ {
+		}
+		return i
+	}
 	head := 0
-	if keep[0].Role == "user" {
+	if turn[0].Role == "user" {
 		head = 1
 	}
-	sum := c.all(keep)
-	for sum > room {
-		end := head + 1
-		for end < len(keep) && keep[end].Role == "tool" {
-			end++
+	start, sum := head, c.all(turn[:head])
+	for i := head; i < len(turn); i = after(i) {
+		if sum += c.all(turn[i:after(i)]); sum > room {
+			for start < i && sum > room*3/5 { // the newest step always stays
+				sum -= c.all(turn[start:after(start)])
+				start = after(start)
+			}
 		}
-		if end >= len(keep) { // the newest step always stays
-			break
-		}
-		sum -= c.all(keep[head:end])
-		moved = append(moved, keep[head:end]...)
-		keep = slices.Delete(keep, head, end)
 	}
+	keep, moved = slices.Concat(turn[:head], turn[start:]), turn[head:start]
 	for sum > room {
 		at := -1
 		for i, m := range keep {
@@ -489,7 +495,7 @@ func topics(turns [][]*Msg, room int) string {
 // did names a tool call and its outcome in a few words.
 func did(m *Msg, c ToolCall) string {
 	a := argsOf(c)
-	what := a.Path + a.Command + a.Pattern + a.URL
+	what := a.Path + a.Command + a.Args + a.Op + a.Pattern + a.URL + a.Query
 	s := strings.TrimSpace(m.Name + " " + gist(what, 70))
 	switch {
 	case failed(m.Content):
@@ -498,7 +504,7 @@ func did(m *Msg, c ToolCall) string {
 	case m.Diff != "":
 		add, del := diffSize(m.Diff)
 		return fmt.Sprintf("%s (+%d −%d)", s, add, del)
-	case m.Name == "shell":
+	case m.Name == "shell" || m.Name == "git":
 		if l := lastLine(m.Content); l != "" {
 			return s + " → " + gist(l, 90)
 		}
@@ -553,12 +559,15 @@ func changed(msgs []*Msg) (out []string) {
 		if m.Diff == "" {
 			continue
 		}
-		name := diffPath(m.Diff)
-		if _, ok := sum[name]; !ok {
-			order = append(order, name)
+		for _, part := range strings.Split("\n"+m.Diff, "\n--- ")[1:] {
+			name := diffPath(part)
+			if _, ok := sum[name]; !ok {
+				order = append(order, name)
+			}
+			_, part, _ = strings.Cut(part, "\n+++ ")
+			add, del := diffSize(part)
+			sum[name] = size{sum[name].add + add, sum[name].del + del}
 		}
-		add, del := diffSize(m.Diff)
-		sum[name] = size{sum[name].add + add, sum[name].del + del}
 	}
 	for _, name := range order {
 		out = append(out, fmt.Sprintf("%s (+%d −%d)", name, sum[name].add, sum[name].del))
@@ -587,7 +596,7 @@ func failing(all, only []*Msg) (out []string) {
 			continue
 		}
 		a := argsOf(calls[m.CallID])
-		key := m.Name + " " + a.Path + a.Command
+		key := m.Name + " " + a.Path + a.Command + a.Args + a.Op
 		if strings.HasPrefix(m.Name, "mcp__") {
 			key = m.Name
 		}

@@ -88,23 +88,35 @@ jobs:
         run: |
           (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           cat > notes.md <<'NOTES'
-          Native desktop app that finds your llama.cpp server and models on launch. It also talks to Ollama and to any OpenAI-compatible server.
+          Desktop workbench and coding agent for local and cloud models. It finds your llama.cpp server and models on launch.
 
-          New in 1.2.0:
+          New in 1.3.0:
 
-          **Effort follows the free context**
-          - Low, Medium, High, Extra and Max let the model think with up to 15, 35, 60, 80 and 100 % of the context that is free for it, after the prompt, the history and room for a complete answer. The old fixed share and the 65,536 token limit are gone.
-          - The model picker shows the numbers for your next message: free context, thinking cap, answer reserve and the time if all of it is used. They shrink as the chat grows. The cap is a ceiling: a model that is done stops earlier.
-          - In a nearly full context the model answers without thinking instead of losing history.
-          - Where a server takes no hard limit, the list says so instead of showing a number. Settings can hold a limit of your own.
+          **Local and cloud models side by side**
+          - Cloud services with your own API key now sit next to llama.cpp, Ollama, LM Studio and vLLM, and you can switch in the middle of a chat. The README lists them; any compatible server works too. Settings, Servers has a connection test, prices and what each model can do.
+          - API keys are kept in the Windows Credential Manager, the macOS Keychain or the Secret Service, or in an encrypted file where there is none. Keys saved by earlier versions move there on the first start; if you go back to an earlier version, you have to enter them again.
 
-          **Much less memory**
-          - A model the app starts itself no longer keeps a second copy of its weights on computers with 16 GB or less. With a 3B model the total in Task Manager fell from about 1,560 MB to about 253 MB on the test computer. Replies can be a little slower: short tests on a busy computer were not conclusive.
-          - The model leaves the memory after 10 minutes without work and comes back with the next message, which then takes a few seconds longer. The time can be changed in Settings, Performance; 0 keeps the model loaded.
-          - Long chats keep only the messages near the visible part in the page. With a 50-turn chat the window took about 130 MB instead of 206 MB on the test computer (Windows).
-          - Servers that were already running keep their own settings.
+          **A coding agent for your project**
+          - It reads, searches and changes files, runs commands, works with git and pull requests, reads web pages and uses MCP servers.
+          - Four modes, from Plan (reads only) to Auto (asks only for what looks risky). Files are saved before each change, and you can go back to any message.
+          - It reads the instruction files of your project, and runs skills and hooks. The hooks of a project run only after you have allowed them.
+          - Helper agents work side by side, each in its own git worktree if it writes. There is a task board, and prompts can run at set times while the app is open.
+          - Small local models get help: only the tool names at first, repair of badly written calls, and a stop when they go in circles.
 
-          Chats and settings of 1.0.x and 1.1.0 open unchanged.
+          **From outside, all off until you turn it on**
+          - A page for your phone to watch, steer and approve, reports to Telegram, Discord or a webhook, a local API for scripts, and a connection to a Chrome you start yourself.
+          - `llamaboard-go -p "..."` answers one prompt, and what is piped in, without a window.
+
+          **Window**
+          - Three columns: chats, the conversation with its steps and checklist, and a side bar with environment, connectors and changes.
+          - Fixed: in long chats the view could stop following the reply.
+
+          **Good to know**
+          - The rules read the text of a command. They are no sandbox: use Manual mode for projects you do not trust.
+          - The cloud services, Telegram, Discord and the web searches were tested with local stand-ins, not with the real services. The Linux and macOS versions pass the automatic tests but were not tried by hand.
+          - On Windows the app itself takes about 43 MB of memory at the start and 51 MB after 100 turns in one chat. The web view comes on top of that.
+
+          Chats and settings of earlier versions open unchanged.
 
           - **Windows** (amd64): run the `.exe`. Needs the WebView2 Runtime. The file is unsigned.
           - **Linux** (amd64): `chmod +x`, then run. Needs GTK 4 and WebKitGTK 6.0.

@@ -170,7 +170,7 @@ func TestEndpoints(t *testing.T) {
 	if s.up().ep.ID != localID {
 		t.Fatal("removing the active server must fall back to the local one")
 	}
-	reopened, err := newEndpoints(s.home, s.cfg)
+	reopened, err := newEndpoints(s.home, s.cfg, s.vault)
 	must(t, err)
 	if n := len(reopened.saved()); n != 2 {
 		t.Fatal(n, "entries after a restart")
@@ -216,7 +216,7 @@ func TestBackupRoundTrip(t *testing.T) {
 	if v := a.prefs.all(); v["theme"] != "light" || v["extra"] != nil || v["history"] == nil {
 		t.Fatal(v)
 	}
-	if e := a.eps.saved(); len(e) != 2 || e[0].ID != id || e[0].Key != "literal-key-123456" {
+	if e := a.eps.saved(); len(e) != 2 || e[0].ID != id || e[0].Key != "vault:3456" || !a.vault.has(id) {
 		t.Fatalf("restoring on the same computer must keep the keys: %+v", e)
 	}
 	other := testServer(t, "http://127.0.0.1:1")
@@ -556,8 +556,25 @@ func TestVersionIsTheSameEverywhere(t *testing.T) {
 	files, err := webFS.ReadDir("web")
 	must(t, err)
 	for _, f := range files {
-		if n := f.Name(); n != "sw.js" && n != "index.html" && !strings.Contains(shell, "'"+n+"'") {
+		if n := f.Name(); n != "sw.js" && n != "index.html" && !strings.HasPrefix(n, "remote.") && !strings.Contains(shell, "'"+n+"'") {
 			t.Errorf("web/sw.js does not list %s", n)
 		}
+	}
+}
+
+// Another process of the app counts into the same file.
+func TestUsageShared(t *testing.T) {
+	home := t.TempDir()
+	a, err := newUsageBook(home)
+	must(t, err)
+	b, err := newUsageBook(home)
+	must(t, err)
+	for _, u := range []*usageBook{a, b, a} {
+		u.add(Endpoint{ID: "x"}, "m", &Stats{GenN: 10})
+		u.flush()
+	}
+	b.sync()
+	if len(b.doc.Rows) != 1 || b.doc.Rows[0].Gen != 30 || b.run[0].Gen != 10 {
+		t.Errorf("%+v %+v", b.doc.Rows, b.run)
 	}
 }

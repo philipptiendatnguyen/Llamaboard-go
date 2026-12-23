@@ -218,7 +218,7 @@ func (s *Server) reset(settings, chats bool) (string, error) {
 	}
 	if settings {
 		s.tally.flush()
-		for _, n := range []string{"prefs.json", "endpoints.json", "usage.json"} {
+		for _, n := range []string{"prefs.json", "endpoints.json", "usage.json", "access.json", "schedules.json"} {
 			if err := move(filepath.Join(s.home, n)); err != nil {
 				return "", err
 			}
@@ -226,6 +226,12 @@ func (s *Server) reset(settings, chats bool) (string, error) {
 		s.prefs.clear()
 		s.eps.clear()
 		s.tally.clear()
+		s.doors.clear()
+		s.browser.close()
+		for _, kind := range channelKinds {
+			s.channels.open(kind) // all are off now
+		}
+		s.tasks.clear()
 	}
 	s.Poke()
 	return aside, nil

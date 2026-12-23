@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -33,8 +34,11 @@ type Config struct {
 	DenyPaths  []string             `json:"deny_paths"`
 	AllowCmds  []string             `json:"allow_cmds"`
 	DenyCmds   []string             `json:"deny_cmds"`
+	PassEnv    []string             `json:"pass_env"` // variables that look like secrets and that commands get anyway
 	Hooks      map[string][]Hook    `json:"hooks"`
 	MCP        map[string]MCPConfig `json:"mcp"`
+
+	home string // the app's own data, which no tool shows
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -60,12 +64,19 @@ func loadConfig(path string) (*Config, error) {
 const (
 	kindLlama  = "llama.cpp"
 	kindOllama = "ollama"
-	kindOpenAI = "openai"
+	kindOpenAI = "openai" // chat completions, as most servers offer them
+
+	kindResponses = "openai-responses"
+	kindAnthropic = "anthropic"
+	kindGemini    = "gemini"
 )
 
-func validKind(k string) bool {
-	return k == "" || k == kindLlama || k == kindOllama || k == kindOpenAI
-}
+var kinds = []string{kindLlama, kindOllama, kindOpenAI, kindResponses, kindAnthropic, kindGemini}
+
+func validKind(k string) bool { return k == "" || slices.Contains(kinds, k) }
+
+// remoteKind reports a server that answers for models its list does not name.
+func remoteKind(k string) bool { return k != kindLlama && k != kindOllama }
 
 // Upstream is the connection to one model server.
 type Upstream struct {
@@ -109,6 +120,7 @@ func (u *Upstream) Set(raw, key string) error { return u.SetKind(raw, key, "") }
 func (u *Upstream) SetKind(raw, key, kind string) error {
 	base := strings.TrimRight(strings.TrimSpace(raw), "/")
 	base = strings.TrimSuffix(base, "/v1") // many clients want the version in the base URL
+	base = strings.TrimSuffix(base, "/v1beta")
 	p, err := url.Parse(base)
 	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
 		return fmt.Errorf("the server address must be an http(s) URL, got %q", raw)
@@ -159,11 +171,22 @@ func (u *Upstream) addModel(path string, body map[string]any) {
 	}
 }
 
+// versioned finds addresses such as /v1beta/openai or /api/paas/v4, which take the place of /v1.
+var versioned = regexp.MustCompile(`/v\d+[a-z]*(/|$)`)
+
+// at is the address of a path. Paths are written the way llama-server and OpenAI have them.
+func at(base *url.URL, path string) string {
+	if versioned.MatchString(base.Path) {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	return base.String() + path
+}
+
 func (u *Upstream) URL() string { b, _ := u.get(); return b.Redacted() }
 
 func (u *Upstream) host() string { b, _ := u.get(); return b.Hostname() }
 
-var proxied = []string{"/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/speech", "/v1/messages",
+var proxied = []string{"/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/speech", "/v1/audio/transcriptions", "/v1/messages",
 	"/v1/models", "/props", "/slots", "/metrics", "/health", "/models", "/models/load", "/models/unload",
 	"/tokenize", "/detokenize", "/apply-template", "/infill", "/rerank", "/tools"}
 
@@ -174,14 +197,15 @@ func (u *Upstream) Proxy(prefix string) http.Handler {
 		Rewrite: func(p *httputil.ProxyRequest) {
 			base, key := u.get()
 			p.Out.URL.Path = strings.TrimPrefix(p.Out.URL.Path, prefix)
+			if versioned.MatchString(base.Path) {
+				p.Out.URL.Path = strings.TrimPrefix(p.Out.URL.Path, "/v1")
+			}
 			p.Out.URL.RawPath = ""
 			p.SetURL(base)
 			p.Out.Header.Del("Authorization")
 			p.Out.Header.Del("Origin")
 			p.Out.Header.Del("Cookie")
-			if key != "" {
-				p.Out.Header.Set("Authorization", "Bearer "+key)
-			}
+			u.sign(p.Out.Header, key)
 		},
 		ModifyResponse: func(r *http.Response) error {
 			for k := range r.Header {
@@ -330,14 +354,12 @@ func (u *Upstream) do(ctx context.Context, method, path string, in any) (*http.R
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, base.String()+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, at(base, path), rd)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
+	u.sign(req.Header, key)
 	res, err := u.http.Do(req)
 	if err != nil {
 		return nil, noAnswer(base.Host, err)
@@ -373,6 +395,8 @@ type ServerInfo struct {
 	MaxLoaded int            `json:"max_loaded"` // models kept in memory at once, 0 when unknown
 	Vision    *bool          `json:"vision"`     // nil when the server does not say
 	Audio     *bool          `json:"audio"`
+	Tools     *bool          `json:"tools"`        // native tool calls
+	Cache     *bool          `json:"prompt_cache"` // the server bills repeated prompts less when asked to
 	Think     ThinkCaps      `json:"think"`
 	MaxOut    int            `json:"max_out,omitempty"` // longest reply the model can write, 0 when unknown
 	Asleep    bool           `json:"asleep,omitempty"`  // the server has let go of the model until the next request
@@ -387,7 +411,7 @@ func (i ServerInfo) budget() int {
 	switch {
 	case i.NCtx > 0:
 		return i.NCtx
-	case i.Kind == kindOpenAI:
+	case i.Kind != "" && remoteKind(i.Kind):
 		return 32768
 	}
 	return 4096
@@ -416,8 +440,14 @@ type ModelEntry struct {
 	NCtx   int    `json:"n_ctx,omitempty"`
 	NTrain int    `json:"n_ctx_train,omitempty"`
 	Vision *bool  `json:"vision,omitempty"`
-	think  ThinkCaps
-	maxOut int
+	Tools  *bool  `json:"tools,omitempty"`
+	MaxOut int    `json:"max_out,omitempty"`
+	Name   string `json:"name,omitempty"`
+
+	RateIn    float64 `json:"rate_in,omitempty"` // prices the server lists itself, per million tokens
+	RateOut   float64 `json:"rate_out,omitempty"`
+	RateCache float64 `json:"rate_cache,omitempty"`
+	think     ThinkCaps
 }
 
 // inMemory reports whether a model answers without being loaded first. llama-server wakes a sleeping one by itself.
@@ -462,10 +492,34 @@ type modelItem struct {
 		NCtx   flexInt `json:"n_ctx"`
 		NTrain flexInt `json:"n_ctx_train"`
 	} `json:"meta"`
-	Length flexInt `json:"context_length"`     // llama.cpp router, OpenRouter
-	MaxLen flexInt `json:"max_model_len"`      // vLLM
-	MaxCtx flexInt `json:"max_context_length"` // LM Studio, Mistral
-	Window flexInt `json:"context_window"`     // Groq
+	Length flexInt  `json:"context_length"`     // llama.cpp router, OpenRouter
+	MaxLen flexInt  `json:"max_model_len"`      // vLLM
+	MaxCtx flexInt  `json:"max_context_length"` // LM Studio, Mistral
+	Window flexInt  `json:"context_window"`     // Groq, DeepSeek
+	Out    flexInt  `json:"max_output_tokens"`  // this and the next two: DeepSeek
+	Input  []string `json:"input_modalities"`
+	Effort *struct {
+		Levels []string `json:"supported_levels"`
+	} `json:"effort"`
+	Can *struct { // Mistral
+		Tools  *bool `json:"function_calling"`
+		Vision *bool `json:"vision"`
+	} `json:"capabilities"`
+	Price *struct { // OpenRouter, dollars per token
+		In    flexPrice `json:"prompt"`
+		Out   flexPrice `json:"completion"`
+		Cache flexPrice `json:"input_cache_read"`
+	} `json:"pricing"`
+}
+
+// flexPrice reads dollars per token, given as text, and keeps dollars per million.
+type flexPrice float64
+
+func (f *flexPrice) UnmarshalJSON(b []byte) error {
+	if v, err := strconv.ParseFloat(strings.Trim(string(b), `"`), 64); err == nil && v > 0 && v < 1 {
+		*f = flexPrice(math.Round(v*1e12) / 1e6)
+	}
+	return nil
 }
 
 type modelList struct {
@@ -487,10 +541,21 @@ func (m modelItem) entry(status string) ModelEntry {
 	if m.Meta.Params > 0 {
 		e.Params = compactCount(int(m.Meta.Params))
 	}
-	if len(m.Arch.Input) > 0 {
-		v := slices.Contains(m.Arch.Input, "image")
+	if in := append(m.Arch.Input, m.Input...); len(in) > 0 {
+		v := slices.Contains(in, "image")
 		e.Vision = &v
 	}
+	if m.Params != nil {
+		v := slices.Contains(m.Params, "tools")
+		e.Tools = &v
+	}
+	if m.Can != nil {
+		e.Tools, e.Vision = cmp.Or(m.Can.Tools, e.Tools), cmp.Or(m.Can.Vision, e.Vision)
+	}
+	if m.Price != nil {
+		e.RateIn, e.RateOut, e.RateCache = float64(m.Price.In), float64(m.Price.Out), float64(m.Price.Cache)
+	}
+	e.MaxOut = int(cmp.Or(m.Top.MaxOut, m.Out))
 	if m.Status != nil {
 		e.Status = m.Status.Value
 		if m.Status.Failed {
@@ -507,6 +572,9 @@ func (m modelItem) think(host string) ThinkCaps {
 	if m.Params != nil {
 		ok := slices.Contains(m.Params, "reasoning") || slices.Contains(m.Params, "reasoning_effort")
 		t = ThinkCaps{Known: true, Thinks: ok, Try: ok}
+	}
+	if m.Effort != nil && len(m.Effort.Levels) > 0 {
+		t = ThinkCaps{Known: true, Thinks: true, Levels: m.Effort.Levels}
 	}
 	host = strings.ToLower(host)
 	switch r := m.Reasoning; {
@@ -643,10 +711,10 @@ func (u *Upstream) Info() (ServerInfo, error) {
 	switch kind {
 	case kindOllama:
 		info, err = u.ollamaInfo(ctx)
-	case kindOpenAI:
-		info, err = u.openaiInfo(ctx)
-	default:
+	case kindLlama:
 		info, err = u.llamaInfo(ctx)
+	default:
+		info, err = u.openaiInfo(ctx, kind)
 	}
 	if err != nil {
 		return info, err
@@ -658,6 +726,7 @@ func (u *Upstream) Info() (ServerInfo, error) {
 	if info.Vision == nil {
 		info.Vision = u.ep.Vision
 	}
+	u.tune(&info)
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	info.Think = u.learned(info.Model, info.Think)
@@ -665,6 +734,23 @@ func (u *Upstream) Info() (ServerInfo, error) {
 		u.info, u.infoAt = info, time.Now()
 	}
 	return info, nil
+}
+
+// tune puts what the user says about a model above what the server says.
+func (u *Upstream) tune(info *ServerInfo) {
+	m, ok := u.ep.Models[info.Model]
+	if !ok {
+		return
+	}
+	info.NCtx, info.MaxOut = cmp.Or(m.NCtx, info.NCtx), cmp.Or(m.MaxOut, info.MaxOut)
+	info.Vision, info.Tools, info.Cache = cmp.Or(m.Vision, info.Vision), cmp.Or(m.Tools, info.Tools), cmp.Or(m.Cache, info.Cache)
+	switch {
+	case m.Reasoning == nil:
+	case !*m.Reasoning:
+		info.Think = ThinkCaps{Known: true}
+	case !info.Think.Thinks:
+		info.Think.Thinks, info.Think.Try = true, len(info.Think.Levels) == 0
+	}
 }
 
 // Recent returns the last Info while it is fresh, so starting a reply costs no extra round trip.
@@ -691,11 +777,13 @@ func (u *Upstream) about(info ServerInfo, model string) ServerInfo {
 		return info
 	}
 	e := find(info.Models, model)
-	if e.ID == "" || info.Kind != kindOpenAI {
+	if e.ID == "" || !remoteKind(info.Kind) {
 		e.think = info.unlisted
 	}
-	info.Model, info.NCtx, info.MaxOut = model, cmp.Or(e.NCtx, u.ep.NCtx), e.maxOut
-	info.Vision, info.Audio, info.Asleep, info.Think = cmp.Or(e.Vision, u.ep.Vision), nil, e.Status == "sleeping", u.corrected(model, e.think)
+	info.Model, info.NCtx, info.MaxOut = model, cmp.Or(e.NCtx, u.ep.NCtx), e.MaxOut
+	info.Vision, info.Audio, info.Tools, info.Asleep, info.Think = cmp.Or(e.Vision, u.ep.Vision), nil, e.Tools, e.Status == "sleeping", e.think
+	u.tune(&info)
+	info.Think = u.corrected(model, info.Think)
 	return info
 }
 
@@ -845,6 +933,8 @@ func (u *Upstream) ollamaInfo(ctx context.Context) (ServerInfo, error) {
 		if show.Capabilities != nil {
 			v := slices.Contains(show.Capabilities, "vision")
 			info.Vision = &v
+			t := slices.Contains(show.Capabilities, "tools")
+			info.Tools = &t
 		}
 		if t := &info.Think; show.Thinking != nil {
 			for _, v := range show.Thinking.Values {
@@ -870,26 +960,18 @@ func (u *Upstream) ollamaInfo(ctx context.Context) (ServerInfo, error) {
 	return info, nil
 }
 
-func (u *Upstream) openaiInfo(ctx context.Context) (ServerInfo, error) {
+func (u *Upstream) openaiInfo(ctx context.Context, kind string) (ServerInfo, error) {
 	info := ServerInfo{Mode: "router"}
-	var list modelList
-	if err := u.JSON(ctx, "GET", "/v1/models", nil, &list); err != nil {
-		if c := statusOf(err); c != http.StatusNotFound && c != http.StatusMethodNotAllowed {
-			return info, err
-		}
-		// A server without a model list can still chat once a model name is typed in.
+	models, unlisted, err := u.models(ctx, kind)
+	if c := statusOf(err); err != nil && c != http.StatusNotFound && c != http.StatusMethodNotAllowed {
+		return info, err // without a model list a server can still chat once a model name is typed in
 	}
-	info.unlisted = modelItem{}.think(u.host())
-	for _, m := range list.Data {
-		e := m.entry("available")
-		e.think, e.maxOut = m.think(u.host()), int(m.Top.MaxOut)
-		info.Models = append(info.Models, e)
-	}
+	info.Models, info.unlisted = models, unlisted
 	if info.Model = u.routedModel(); info.Model == "" { // a name typed in by the user need not be listed
 		info.Model = u.choose(info.Models, nil)
 	}
 	if e := find(info.Models, info.Model); e.ID != "" {
-		info.NCtx, info.Vision, info.Think, info.MaxOut = e.NCtx, e.Vision, e.think, e.maxOut
+		info.NCtx, info.Vision, info.Tools, info.Think, info.MaxOut = e.NCtx, e.Vision, e.Tools, e.think, e.MaxOut
 	} else {
 		info.Think = info.unlisted
 	}
@@ -909,7 +991,8 @@ func (u *Upstream) SetLoaded(ctx context.Context, model string, on bool) error {
 			keep = "30m"
 		}
 		return u.JSON(ctx, "POST", "/api/generate", map[string]any{"model": model, "keep_alive": keep, "stream": false}, &struct{}{})
-	case kindOpenAI:
+	case kindLlama:
+	default:
 		return errors.New("this endpoint cannot load or unload models")
 	}
 	path, there := "/models/unload", "not running"
@@ -1031,7 +1114,8 @@ type Telemetry struct {
 
 func ptr(f float64) *float64 { return &f }
 
-var pingPath = map[string]string{kindLlama: "/health", kindOllama: "/api/version", kindOpenAI: "/v1/models"}
+var pingPath = map[string]string{kindLlama: "/health", kindOllama: "/api/version", kindOpenAI: "/v1/models",
+	kindResponses: "/v1/models", kindAnthropic: "/v1/models?limit=1", kindGemini: "/v1beta/models?pageSize=1"}
 
 // ping times the lightest request a server has. A llama-server that is still loading answers 503.
 func (u *Upstream) ping(ctx context.Context) (took time.Duration, loading bool, err error) {

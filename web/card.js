@@ -1,8 +1,8 @@
 // The live numbers above the message box, how much history is sent, and the connection in the header.
 import { $, el, text, state, sid, api, on, later, seg } from './core.js';
-import { totals, tokens, context, count, duration, delay, rate, money, savedShare } from './stats.js';
+import { totals, tokens, context, count, duration, delay, rate, money, savedShare, spark } from './stats.js';
 import { pref, setPref } from './prefs.js';
-import { choice, setChoice, contextMax, current } from './picker.js';
+import { choice, setChoice, contextMax, current, entryOf } from './picker.js';
 
 export const DEPTHS = [['off', 'off', 'Every turn is sent word for word'], ['lite', 'lite', 'Repeats are left out. Older turns are shortened once they no longer fit'],
   ['full', 'full', 'Recent turns word for word, older ones as a structured summary'], ['ultra', 'ultra', 'The last exchange and a short note about everything before it']];
@@ -21,29 +21,27 @@ function recount() {
 }
 
 function draw() {
-  const l = live || { prompt_n: 0, cache_n: 0, gen_n: 0, elapsed_ms: 0 }, last = sum.last, { ep } = current();
-  const prompt = l.prompt_n + l.cache_n, now = prompt + l.gen_n, priced = ep.rate_in || ep.rate_out;
-  const cost = sum.cost + (prompt * (ep.rate_in || 0) + l.gen_n * (ep.rate_out || 0)) / 1e6;
-  text($('c-cost'), cost || priced || ep.local ? money(cost) : '—');
-  text($('c-cost2'), priced ? `$${ep.rate_in || 0} / $${ep.rate_out || 0} per 1M` : ep.local ? 'Local' : 'No price set');
-  $('c-cost2').title = priced ? `1M tokens cost $${ep.rate_in || 0} read and $${ep.rate_out || 0} written` : '';
-  text($('c-tok'), count(sum.total + now));
-  text($('c-tok2'), `${count(sum.prompt + prompt)} in, ${count(sum.gen + l.gen_n)} out`);
+  const l = live || { prompt_n: 0, cache_n: 0, gen_n: 0, elapsed_ms: 0 }, last = sum.last, { ep, model } = current(), team = state.helpers || { tokens: 0, cost: 0, ms: 0 };
+  const prompt = l.prompt_n + l.cache_n, now = prompt + l.gen_n, own = entryOf(ep, model), rateIn = own.rate_in || ep.rate_in || 0, rateOut = own.rate_out || ep.rate_out || 0, priced = rateIn || rateOut;
+  const cost = sum.cost + team.cost + (prompt * rateIn + l.gen_n * rateOut) / 1e6, turns = `${sum.turns} turn${sum.turns === 1 ? '' : 's'}`;
+  text($('c-cost'), cost || priced ? money(cost) : ep.local ? 'Local · $0' : '—');
+  text($('c-cost2'), cost && sum.turns ? `last ${money(last?.cost)}, ⌀ ${money(cost / sum.turns)} a turn` : priced ? `$${rateIn} / $${rateOut} per 1M` : ep.local ? 'Runs on your computer' : 'No price set');
+  $('c-cost2').title = priced ? `1M tokens cost $${rateIn} read and $${rateOut} written` : '';
+  text($('c-tok'), count(sum.total + now + team.tokens));
   const max = contextMax(), c = context(now || used, max);
-  text($('c-ctx'), c.pct === null ? count(now || used) : c.pct && c.pct < 10 ? c.pct.toFixed(1) + '%' : Math.round(c.pct) + '%');
-  text($('c-ctx2'), max ? `${count(c.left)} of ${count(max)} left` : 'Window unknown');
-  $('c-ctx').className = c.level;
+  text($('c-tok2'), `${turns}, ${c.pct === null ? 'window unknown' : `${c.pct && c.pct < 10 ? c.pct.toFixed(1) : Math.round(c.pct)}% of ${count(max)}`}`);
+  $('c-tok2').className = c.level;
+  $('c-tok2').parentElement.title = `${count(sum.prompt + prompt)} read, ${count(sum.gen + l.gen_n)} written${team.tokens ? `, ${count(team.tokens)} by agents` : ''}${max ? `\nContext: ${count(c.left)} of ${count(max)} left` : ''}`;
   $('c-bar').className = 'bar ' + c.level;
   $('c-bar').firstChild.style.transform = `scaleX(${Math.min(1, (c.pct || 0) / 100).toFixed(3)})`;
-  const ms = sum.ms + l.elapsed_ms;
+  const ms = sum.ms + l.elapsed_ms + team.ms;
   text($('c-time'), ms ? duration(ms) : '—');
-  text($('c-time2'), sum.turns ? `${sum.turns} turn${sum.turns === 1 ? '' : 's'}${ms ? `, ⌀ ${duration(ms / sum.turns)}` : ''}` : 'No turns yet');
-  text($('c-tps'), rate(live ? l.tps : last?.gen_tps));
-  const peak = live ? l.peak : last?.peak_tps;
-  text($('c-tps2'), peak ? `tok/s, peak ${rate(peak)}` : 'tok/s');
-  const first = live ? l.ttft_ms : last?.ttft_ms, cached = live || last ? tokens(live || last).cache : null;
-  text($('c-ttft'), first ? duration(first) : '—');
-  text($('c-ttft2'), cached === null ? '' : `${cached}% cached`);
+  text($('c-time2'), sum.turns && ms ? `⌀ ${duration(ms / sum.turns)} a turn` : 'No turns yet');
+  const tps = live ? l.tps : last?.gen_tps, peak = live ? l.peak : last?.peak_tps, first = live ? l.ttft_ms : last?.ttft_ms, cached = live || last ? tokens(live || last).cache : null;
+  text($('c-tps'), tps ? `${rate(tps)} tok/s` : '—');
+  text($('c-tps2'), first ? `first token ${duration(first)}` : 'No reply yet');
+  $('c-tps2').parentElement.title = [peak && `peak ${rate(peak)} tok/s`, cached !== null && `${cached}% of the prompt came from the cache`].filter(Boolean).join('\n');
+  $('c-spark').querySelector('path').setAttribute('d', spark(live && l.tps ? [...sum.speeds, l.tps] : sum.speeds));
 }
 
 // ---- how much history is sent ----
@@ -86,7 +84,13 @@ function showConnection() {
   text(label, starting ? t.launch : SAY[t.state] || 'Connecting…');
   text(more, up && t.ping_ms != null ? delay(t.ping_ms) : t.state === 'reconnecting' && t.retry_in ? `in ${t.retry_in} s` : '');
   $('conn').title = t.error || (up ? `${t.model || 'No model loaded'}${t.slots_busy ? ', working' : ''}` : 'Open the server settings');
-  $('chip-server').firstChild.className = 'dot ' + (current().ep.active ? DOT[t.state] || '' : '');
+  const { ep } = current(), mark = 'dot ' + (ep.active ? DOT[t.state] || '' : '');
+  $('chip-server').firstChild.className = mark;
+  const [spot, name, kind] = $('status-chip').children; // the same at the foot of the left side
+  spot.className = mark;
+  text(name, ep.name || 'No server');
+  text(kind, ep.local ? 'Local' : ep.id ? 'Cloud' : '');
+  kind.hidden = kind.textContent === ep.name || !kind.textContent;
 }
 
 export function initCard() {
@@ -108,9 +112,10 @@ export function initCard() {
   on('stats', () => { recount(); savedByLast(); });
   on('status', is => { if (!is) recount(); });
   on('stream', l => { live = l; draw(); });
-  on('choice', () => { showDepth(); draw(); });
+  on('choice', () => { showDepth(); draw(); showConnection(); });
   on('server', () => { fold(); showDepth(); draw(); showConnection(); });
   on('models', draw);
+  on('helpers', draw);
   on('telemetry', showConnection);
   on('launch', showConnection);
 }

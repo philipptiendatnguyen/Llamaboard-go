@@ -1,9 +1,10 @@
 // The frame around everything: side rails, tabs, the panel at the bottom, splitters and swipes.
 import { $, tell } from './core.js';
+import { openPop, menuItem } from './picker.js';
 
 const layout = $('layout'), narrow = matchMedia('(max-width:800px)');
 const nav = group => document.querySelector(`.tabs[data-group="${group}"]`);
-const chosen = group => nav(group).querySelector('[aria-selected=true]').dataset.tab;
+const chosen = group => nav(group)?.querySelector('[aria-selected=true]').dataset.tab || group;
 
 // The rails open the way they were left.
 const remember = () => localStorage.setItem('rails', JSON.stringify({ left: !layout.classList.contains('no-left'), right: !layout.classList.contains('no-right'), tab: chosen('right') }));
@@ -88,6 +89,8 @@ function swipes() {
 }
 
 export function initLayout() {
+  $('more-tabs').onclick = () => openPop($('more-tabs'), 'More panels', [...nav('right').querySelectorAll('.extra')].map(b => menuItem(b.textContent, () => showTab('right', b.dataset.tab))), 180);
+  $('btn-dock').onclick = toggleDock;
   $('tg-left').onclick = () => toggleRail('left');
   $('tg-right').onclick = () => toggleRail('right');
   $('dock-close').onclick = toggleDock;

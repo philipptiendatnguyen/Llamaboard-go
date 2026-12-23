@@ -1,12 +1,13 @@
 // The message box: text, attachments, commands, history and the token estimate.
-import { $, el, text, state, sid, api, toast, guard, on, tell, later } from './core.js';
+import { $, el, text, state, sid, api, toast, guard, on, tell, later, seg } from './core.js';
 import { md } from './md.js';
 import { icon } from './icons.js';
 import { count, bytes } from './stats.js';
 import { pref, setPref } from './prefs.js';
-import { choice, setChoice, contextMax, sees } from './picker.js';
+import { choice, setChoice, contextMax, sees, openPop, menuItem } from './picker.js';
 import { post, stopRun } from './chat.js';
 import { slashList, runSlash } from './commands.js';
+import { initVoice } from './voice.js';
 
 const input = $('input');
 let files = []; // {type, name, mime, data} and what the box shows about them: n, exact, cut
@@ -29,6 +30,7 @@ function changed() {
   if (!$('preview').hidden) $('preview').innerHTML = md(input.value);
   suggest();
   measure();
+  showQueue();
 }
 
 // ---- token estimate ----
@@ -95,22 +97,67 @@ function showFiles() {
 
 // ---- commands ----
 
-let pick = 0;
+let pick = 0, offered = [];
 function suggest() {
-  const m = input.value.match(/^\/([\w-]*)$/), found = m ? slashList().filter(c => c.name.startsWith(m[1])) : [];
-  $('menu').hidden = !found.length;
-  if (!found.length) return input.removeAttribute('aria-activedescendant');
-  pick = Math.min(pick, found.length - 1);
-  $('menu').replaceChildren(...found.map((c, i) => el('button', { type: 'button', id: 'cmd-' + i, role: 'option', tabIndex: -1, 'aria-selected': String(i === pick), class: i === pick ? 'on' : '',
-    'data-name': c.name, onclick: () => choose(c.name) }, el('span', { class: 'mono' }, '/' + c.name), el('span', { class: 'muted' }, c.help))));
+  const m = input.value.match(/^\/([\w:-]*)$/), at = mention();
+  if (at) return offerFiles(at[2]);
+  offer(m ? slashList().filter(c => c.name.startsWith(m[1])).map(c => ({ label: '/' + c.name, note: c.help, run: () => choose(c) })) : []);
+}
+
+function offer(items) {
+  offered = items;
+  $('menu').hidden = !items.length;
+  if (!items.length) return input.removeAttribute('aria-activedescendant');
+  pick = Math.min(pick, items.length - 1);
+  $('menu').replaceChildren(...items.map((c, i) => el('button', { type: 'button', id: 'cmd-' + i, role: 'option', tabIndex: -1, 'aria-selected': String(i === pick), class: i === pick ? 'on' : '',
+    onclick: c.run }, el('span', { class: 'mono' }, c.label), el('span', { class: 'muted ell' }, c.note || ''))));
   input.setAttribute('aria-activedescendant', 'cmd-' + pick);
   $('menu').children[pick].scrollIntoView({ block: 'nearest' });
 }
 
-function choose(name) {
+function choose(c) {
+  if (c.skill) return loadInput(`/${c.name} `); // what it is about can be added
   loadInput('');
-  runSlash(name, '');
+  runSlash(c.name, '');
 }
+
+// ---- files named with @ ----
+
+const mention = () => input.value.slice(0, input.selectionEnd).match(/(^|\s)@([^\s@]*)$/);
+
+const offerFiles = later(async q => {
+  let found = [];
+  try { found = await api('/api/files?' + new URLSearchParams({ s: sid(), q })); } catch { /* nothing is offered then */ }
+  if (mention()?.[2] !== q) return; // typed on meanwhile
+  offer(found.map(path => ({ label: path, run: guard(() => name(path)) })));
+}, 120);
+
+// name puts a file into the message: its path for a model with tools, which reads it itself, or else its text.
+async function name(path) {
+  const end = input.selectionEnd, start = end - mention()[2].length - 1, chat = pref('chat');
+  if (chat) await addFiles([new File([(await api('/api/file?' + new URLSearchParams({ s: sid(), path }))).text], path, { type: 'text/plain' })]);
+  const put = chat ? '' : `\`${path}\` `, value = input.value;
+  loadInput(value.slice(0, start) + put + value.slice(end));
+  input.setSelectionRange(start + put.length, start + put.length);
+}
+
+// ---- messages handed over while the model works ----
+
+let queue = [];
+function showQueue() {
+  $('queue').hidden = !state.running || !input.value.trim();
+  $('queued').replaceChildren(...queue.map(t => el('div', { class: 'row muted' }, el('span', { class: 'tag' }, 'Queued'), el('span', { class: 'ell' }, t))));
+}
+
+const enqueue = guard(async () => {
+  const words = input.value.trim();
+  if (!state.running) return submit();
+  if (!words) return;
+  if (files.length) return toast('Files can be sent once the reply is finished');
+  await api('/api/steer', { s: sid(), text: words });
+  queue.push(words);
+  loadInput('');
+});
 
 // ---- sending ----
 
@@ -118,11 +165,13 @@ const submit = guard(async () => {
   const content = input.value.trim();
   if (sending || !content && !files.length) return;
   const slash = content.match(/^\/([\w-]+)\s*([\s\S]*)$/);
-  if (slash && slashList().some(c => c.name === slash[1])) {
+  const command = slash && slashList().find(c => c.name === slash[1]);
+  if (command && !command.skill) {
     loadInput('');
     return runSlash(slash[1], slash[2]);
   }
-  if (state.running) return toast('Wait for the reply, or stop it with Esc');
+  if (state.running) return toast('Ctrl+Enter hands it over while the model works, Esc stops the reply');
+  if (command && pref('chat')) await setMode(mode || 'ask'); // it needs tools
   sending = true;
   try {
     await post({ content, attachments: files.map(({ type, name, mime, data }) => ({ type, name, mime, data })), ...editing === null ? {} : { parent: editing } });
@@ -163,9 +212,13 @@ function older(step) {
 // ---- what the model may do ----
 
 let mode = '';
+const SIDES = [['chat', 'Chat', 'Talk only. The model gets no tools'], ['code', 'Code', 'The model reads and changes the project, within the mode below the message']];
 function showMode() {
   if (state.sess) mode = state.sess.mode;
-  $('mode').value = pref('chat') ? 'chat' : mode || state.info.mode || 'ask';
+  const code = mode || state.info.mode || 'ask';
+  $('mode').value = pref('chat') ? 'chat' : code;
+  seg($('kind'), SIDES, pref('chat') ? 'chat' : 'code', side => setMode(side === 'chat' ? 'chat' : code));
+  tell('mode');
 }
 
 export const setMode = guard(async next => {
@@ -183,11 +236,12 @@ function keys(e) {
   const menu = !$('menu').hidden, step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
   if (e.isComposing) return;
   if (menu && step) {
-    pick = (pick + step + $('menu').children.length) % $('menu').children.length;
-    suggest();
-  } else if (menu && (e.key === 'Tab' || e.key === 'Enter')) choose($('menu').children[pick].dataset.name);
+    pick = (pick + step + offered.length) % offered.length;
+    offer(offered);
+  } else if (menu && (e.key === 'Tab' || e.key === 'Enter') && !e.ctrlKey && !e.metaKey) offered[pick].run();
   else if (menu && e.key === 'Escape') $('menu').hidden = true;
   else if (editing !== null && e.key === 'Escape') reset();
+  else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) enqueue();
   else if (e.key === 'Enter' && !e.shiftKey && !matchMedia('(pointer:coarse)').matches) submit();
   else if (e.key === 'ArrowUp' && !e.shiftKey && input.selectionEnd === 0 && older(-1)) { /* done */ }
   else if (e.key === 'ArrowDown' && !e.shiftKey && input.selectionStart === input.value.length && at !== null && older(1)) { /* done */ }
@@ -207,7 +261,9 @@ export function initComposer() {
     $('tg-preview').setAttribute('aria-pressed', String(!$('preview').hidden));
     changed();
   };
-  $('btn-attach').onclick = () => $('file').click();
+  $('btn-attach').onclick = () => openPop($('btn-attach'), 'Add to the message', [menuItem('Attach files…', () => $('file').click()), menuItem('Mention a file of the project', () => loadInput(input.value.replace(/(\S)$/, '$1 ') + '@'))], 240);
+  $('queue').onclick = enqueue;
+  initVoice(words => loadInput(input.value.replace(/(\S)$/, '$1 ') + words));
   $('file').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
   $('mode').onchange = () => setMode($('mode').value);
   let over = 0;
@@ -221,10 +277,16 @@ export function initComposer() {
   addEventListener('drop', e => { e.preventDefault(); hide(); addFiles([...e.dataTransfer.files]); });
   let chat = '';
   on('session', () => {
-    if (chat !== sid() && editing !== null) reset(); // it belonged to the other chat
+    if (chat !== sid()) {
+      if (editing !== null) reset(); // it belonged to the other chat
+      queue = [];
+    }
     chat = sid();
     showMode();
+    showQueue();
   });
+  on('status', is => { if (!is) queue = []; showQueue(); });
+  on('msg', m => { if (m.role === 'user' && queue.includes(m.content)) { queue.splice(queue.indexOf(m.content), 1); showQueue(); } });
   on('prefs', key => { if (key === 'chat') showMode(); });
   on('server', showMode);
   on('input', loadInput);

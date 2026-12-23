@@ -1,10 +1,10 @@
 // State and helpers every module uses. It imports nothing, so no import cycle runs through it.
 export const $ = id => document.getElementById(id);
-export const state = { info: {}, sessions: [], sess: null, running: false, busy: new Set(), tele: {}, asleep: false, budget: null };
+export const state = { info: {}, sessions: [], sess: null, running: false, busy: new Map(), tele: {}, asleep: false, budget: null };
 export const sid = () => state.sess?.id || '';
 export const inWindow = location.protocol === 'wails:' || location.hostname === 'wails.localhost';
 
-// Modules announce what changed, the others listen: session, status, stream, telemetry, choice, prefs, server, budget, tab, wake.
+// Modules announce what changed, the others listen: session, mode, status, stream, telemetry, choice, prefs, server, budget, tab, wake.
 const watchers = {};
 export const on = (name, fn) => { (watchers[name] ||= []).push(fn); };
 export const tell = (name, data) => { for (const fn of watchers[name] || []) fn(data); };
@@ -71,11 +71,13 @@ export function toast(msg, bad = msg instanceof Error) {
   toastTimer = setTimeout(() => { t.textContent = ''; }, bad ? 9000 : 4000);
 }
 
+on('toast', toast);
+
 export const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e); } };
 
 export function modal(...nodes) {
   $('modal').className = '';
-  $('modal-body').replaceChildren(...nodes);
+  $('modal-body').replaceChildren(...nodes.filter(Boolean));
   const row = $('modal-body').querySelector(':scope>div.row.end:last-child,:scope>form>div.row.end:last-child'), main = row?.querySelector('.primary');
   if (row) (main || row.firstChild).before(el('button', { type: 'button', onclick: () => $('modal').close() }, main ? 'Cancel' : 'Close'));
   $('modal-close').parentElement.hidden = !!row; // one row of buttons is enough

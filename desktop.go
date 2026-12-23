@@ -2,12 +2,14 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -106,9 +108,7 @@ func runDesktop(upstream, project string) {
 		Mac:   application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
 		Linux: application.LinuxOptions{ProgramName: "llamaboard-go"},
 		OnShutdown: func() {
-			s.launch.Close()
-			s.agents.procs.KillAll()
-			s.tally.flush()
+			s.close()
 		},
 	})
 	dark, look := true, application.NSAppearanceNameDarkAqua
@@ -176,7 +176,15 @@ func runDesktop(upstream, project string) {
 			cancel() // dropped for falling behind; subscribe again
 		}
 	}()
-	s.mcp.Start(s.cfg.MCP)
+	var front atomic.Bool
+	d.win.OnWindowEvent(events.Common.WindowFocus, func(*application.WindowEvent) { front.Store(true) })
+	d.win.OnWindowEvent(events.Common.WindowLostFocus, func(*application.WindowEvent) { front.Store(false) })
+	s.bus.tap(func(_, typ string, data []byte) { // the taskbar shows that something waits or is done
+		if !front.Load() && (typ == "approval" || typ == "ask" || typ == "schedule" || typ == "status" && !bytes.Contains(data, []byte(`"running":true`))) {
+			go d.win.Flash(true)
+		}
+	})
+	s.open()
 	go s.telemetryLoop()
 	go s.updateLoop()
 	if s.up() == s.eps.local() { // another server was chosen last time: leave llama-server alone

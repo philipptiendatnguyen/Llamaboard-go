@@ -110,6 +110,11 @@ const setLoaded = guard(async (ep, model, onoff, done) => {
 
 const same = (a, b) => !!a && !!b && a.endpoint === b.endpoint && a.model === b.model;
 const pins = () => pref('pins', []);
+// pickHot answers Alt with a number: the pinned models, in the order they were pinned.
+export function pickHot(n) {
+  const p = pins()[n - 1];
+  if (p) pickModel(p.endpoint, p.model); else tell('toast', `No model is pinned as number ${n}. The pin is in the list of all models.`);
+}
 export function togglePin(ref) {
   setPref('pins', pins().some(p => same(p, ref)) ? pins().filter(p => !same(p, ref)) : [...pins(), ref]);
 }
@@ -321,13 +326,13 @@ const STATUS = { loaded: 'loaded', sleeping: 'asleep', loading: 'loading…', fa
 function modelLine(e, m, info, draw) {
   const ref = { endpoint: e.id, model: m.id }, now = current(), isDefault = same(pref('default'), ref), pinned = pins().some(p => same(p, ref));
   const facts = [m.params, m.quant, m.n_ctx > 0 ? count(m.n_ctx) + ' ctx' : m.n_ctx_train > 0 && count(m.n_ctx_train) + ' ctx', m.size > 0 && bytes(m.size), m.vision && 'vision', STATUS[m.status]].filter(Boolean);
-  const small = (name, label, pressed, run) => el('button', { type: 'button', class: 'ic', title: label, 'aria-label': label, 'aria-pressed': String(pressed), onclick: () => { run(); draw(); } }, icon(name));
+  const at = pins().findIndex(p => same(p, ref)) + 1, small = (name, label, pressed, run) => el('button', { type: 'button', class: 'ic', title: label, 'aria-label': label, 'aria-pressed': String(pressed), onclick: () => { run(); draw(); } }, icon(name));
   const loaded = inMemory(m.status);
   return el('div', { class: 'model' },
     item(() => pickModel(e.id, m.id), { 'data-ref': e.id + m.id, title: m.id }, el('span', { class: 'grow' }, el('span', { class: 'ell' }, fileName(m.id)), el('br'), el('span', { class: 'muted' }, facts.join(' · '))),
       now.ep.id === e.id && now.model === m.id && el('span', { class: 'tick' }, icon('check'))),
     info.caps?.load && el('button', { type: 'button', disabled: m.status === 'loading', onclick: () => setLoaded(e.id, m.id, !loaded, draw) }, loaded ? 'Unload' : 'Load'),
-    small('pin', pinned ? 'Unpin' : 'Pin to the short list', pinned, () => togglePin(ref)),
+    small('pin', pinned ? `Unpin. Alt+${at} picks it` : 'Pin to the short list and give it a key', pinned, () => togglePin(ref)),
     small('flag', isDefault ? 'No longer the default' : 'Use for new chats', isDefault, () => setPref('default', isDefault ? null : ref)));
 }
 

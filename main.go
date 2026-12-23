@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -21,7 +22,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -30,25 +33,31 @@ import (
 var webFS embed.FS
 
 type Server struct {
-	cfg     *Config
-	home    string // ~/.obsidian-cc
-	ws      atomic.Pointer[workspace]
-	token   string
-	lan     bool
-	port    string
-	eps     *Endpoints
-	prefs   *Prefs
-	tally   *usageBook
-	inspect *Inspector
-	lab     Lab
-	bus     *Bus
-	agents  *Runtime
-	mcp     *MCP
-	launch  *Launcher
-	shell   Shell         // nil in --headless mode
-	quit    chan struct{} // ends the telemetry loop
-	poke    chan struct{} // makes it run now
-	hidden  atomic.Bool   // the window is minimised, so nobody needs live numbers
+	cfg      *Config
+	home     string // ~/.obsidian-cc
+	ws       atomic.Pointer[workspace]
+	token    string
+	lan      bool
+	port     string
+	eps      *Endpoints
+	vault    *Vault
+	prefs    *Prefs
+	tally    *usageBook
+	inspect  *Inspector
+	lab      Lab
+	bus      *Bus
+	agents   *Runtime
+	doors    Doors
+	channels Channels
+	tasks    Scheduler
+	browser  Browser
+	trees    sync.Mutex // one look at an agent worktree at a time
+	mcp      *MCP
+	launch   *Launcher
+	shell    Shell         // nil in --headless mode
+	quit     chan struct{} // ends the telemetry loop
+	poke     chan struct{} // makes it run now
+	hidden   atomic.Bool   // the window is minimised, so nobody needs live numbers
 }
 
 // workspace is the project folder with its transcripts, swapped as one value so no request sees half a change.
@@ -57,8 +66,14 @@ type workspace struct {
 	store   *Store
 }
 
+func storeOf(home, dir string) *Store {
+	return NewStore(filepath.Join(home, "projects", slug(dir)), dir)
+}
+
 func newWorkspace(home, dir string) *workspace {
-	return &workspace{dir, NewStore(filepath.Join(home, "projects", slug(dir)), dir)}
+	w := &workspace{dir, storeOf(home, dir)}
+	go w.store.prune()
+	return w
 }
 
 func (s *Server) project() string { return s.ws.Load().project }
@@ -83,10 +98,30 @@ func main() {
 	token := flag.String("token", os.Getenv("ETUDE_TOKEN"), "bearer token (env ETUDE_TOKEN)")
 	upstream := flag.String("upstream", "", "llama-server URL (default from settings, else http://127.0.0.1:9931)")
 	project := flag.String("project", "", "project directory the agent works in")
-	flag.Parse()
+	flag.StringVar(project, "dir", "", "the same as --project")
+	var c cliRun
+	flag.StringVar(&c.prompt, "p", "", "answer this `prompt` (and what is piped in) without a window, then exit")
+	flag.StringVar(&c.model, "model", "", "with -p: model, or server:model")
+	flag.StringVar(&c.effort, "effort", "", "with -p: low, medium, high, extra or max")
+	flag.StringVar(&c.mode, "permission-mode", "", "with -p: "+strings.Join(modes, ", ")+"; what would need an approval is refused")
+	flag.IntVar(&c.steps, "max-steps", 0, "with -p: tool steps before the run ends with exit code 3")
+	flag.BoolVar(&c.json, "json", false, "with -p: print a JSON object")
+	flag.StringVar(&c.output, "output", "", "with -p: write the answer to this file")
+	flag.CommandLine.Parse(fixPrompt(os.Args[1:]))
+	cli := false
+	flag.Visit(func(f *flag.Flag) { cli = cli || f.Name == "p" })
 	runtime.GOMAXPROCS(min(4, runtime.GOMAXPROCS(0))) // it mostly waits, and each processor keeps memory of its own
 	debug.SetGCPercent(50)
 	debug.SetMemoryLimit(48 << 20) // far above what it needs; a huge chat makes it collect more often instead of growing
+	if cli {
+		attachConsole()
+		if flag.NArg() > 0 {
+			fmt.Fprintln(os.Stderr, "error: put the prompt in quotes; this was left over:", strings.Join(flag.Args(), " "))
+			os.Exit(exitUsage)
+		}
+		c.dir, c.upstream = cmp.Or(*project, "."), *upstream
+		os.Exit(c.main(os.Stdin, os.Stdout, os.Stderr))
+	}
 	if !*headless {
 		runDesktop(*upstream, *project)
 		return
@@ -105,7 +140,7 @@ func main() {
 		log.Fatal(err)
 	}
 	_, s.port, _ = net.SplitHostPort(ln.Addr().String())
-	s.mcp.Start(s.cfg.MCP)
+	s.open()
 	go s.telemetryLoop()
 	go s.updateLoop()
 	show := "127.0.0.1"
@@ -145,6 +180,9 @@ func newServer(addr, token, upstream, project string) (*Server, error) {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, err
 	}
+	if home, err = filepath.EvalSymlinks(home); err != nil { // compared with resolved paths later
+		return nil, err
+	}
 	if token == "" {
 		tf := filepath.Join(home, "token")
 		b, _ := os.ReadFile(tf)
@@ -159,11 +197,15 @@ func newServer(addr, token, upstream, project string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if upstream != "" {
+	if cfg.home = home; upstream != "" {
 		cfg.Upstream = upstream
 	}
 	noteSecret(token)
-	eps, err := newEndpoints(home, cfg)
+	vault, err := newVault(home)
+	if err != nil {
+		return nil, err
+	}
+	eps, err := newEndpoints(home, cfg, vault)
 	if err != nil {
 		return nil, err
 	}
@@ -182,12 +224,38 @@ func newServer(addr, token, upstream, project string) (*Server, error) {
 	if abs, err = filepath.EvalSymlinks(abs); err != nil {
 		return nil, fmt.Errorf("project: %w", err)
 	}
-	s := &Server{cfg: cfg, home: home, token: token, lan: lan, port: port, eps: eps, prefs: prefs, tally: tally,
-		inspect: &Inspector{}, bus: NewBus(), launch: &Launcher{}, quit: make(chan struct{}), poke: make(chan struct{}, 1)}
+	s := &Server{cfg: cfg, home: home, token: token, lan: lan, port: port, eps: eps, vault: vault, prefs: prefs, tally: tally,
+		inspect: &Inspector{}, bus: NewBus(), launch: &Launcher{asked: upstream}, quit: make(chan struct{}), poke: make(chan struct{}, 1)}
 	s.ws.Store(newWorkspace(home, abs))
-	s.mcp = NewMCP()
+	if s.mcp, err = newMCP(s); err != nil {
+		return nil, err
+	}
 	s.agents = NewRuntime(s)
-	return s, nil
+	s.channels.srv = s
+	if err := s.doors.load(home); err != nil {
+		return nil, err
+	}
+	return s, s.tasks.load(s)
+}
+
+// open starts what a window or a server brings along and a single prompt does not need.
+func (s *Server) open() {
+	s.mcp.Start()
+	s.openSavedAPI()
+	s.channels.Start(s)
+	go s.tasks.loop()
+}
+
+// close ends everything the app started.
+func (s *Server) close() {
+	s.doors.closeAll()
+	s.channels.Close()
+	s.tasks.Close()
+	s.browser.close()
+	s.launch.Close()
+	s.agents.procs.KillAll()
+	s.mcp.Close()
+	s.tally.flush()
 }
 
 func isLoopbackHost(h string) bool {
@@ -216,6 +284,9 @@ func randID(n int) string {
 
 // hostAllowed blocks DNS rebinding: only literal loopback names, or our own IPs in LAN mode.
 func (s *Server) hostAllowed(hostport string) bool {
+	if s.shell != nil { // the window's requests never touch the network; the token check still applies
+		return hostport == "wails.localhost" || hostport == "wails" || hostport == "localhost"
+	}
 	h, p, err := net.SplitHostPort(hostport)
 	if err != nil || p != s.port {
 		return false
@@ -236,19 +307,14 @@ func (s *Server) hostAllowed(hostport string) bool {
 	return false
 }
 
-func (s *Server) guard(next http.Handler) http.Handler {
+// guard lets in requests that name an allowed host, come from no other web page and carry the token.
+func guard(next http.Handler, host func(string) bool, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", csp)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		if s.shell != nil {
-			// The window's requests never touch the network; the token check below still applies.
-			if r.Host != "wails.localhost" && r.Host != "wails" && r.Host != "localhost" {
-				http.Error(w, "forbidden host", http.StatusForbidden)
-				return
-			}
-		} else if !s.hostAllowed(r.Host) {
+		if !host(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
@@ -261,7 +327,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/llm/") {
 			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+			if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -329,7 +395,9 @@ func (s *Server) sessionRoot(id string) (string, error) {
 	return sess.Root, nil
 }
 
-func (s *Server) handler() http.Handler {
+func (s *Server) handler() http.Handler { return guard(s.routes(), s.hostAllowed, s.token) }
+
+func (s *Server) routes() *http.ServeMux {
 	m := http.NewServeMux()
 	web, _ := fs.Sub(webFS, "web")
 	mime.AddExtensionType(".js", "text/javascript; charset=utf-8") // Windows registry can say otherwise
@@ -366,7 +434,11 @@ func (s *Server) handler() http.Handler {
 	}))
 	m.HandleFunc("GET /api/events", s.bus.ServeSSE)
 
-	m.HandleFunc("GET /api/sessions", api(func(r *http.Request) (any, error) { return s.store().List() }))
+	m.HandleFunc("GET /api/sessions", api(func(r *http.Request) (any, error) {
+		list, err := s.store().List()
+		return slices.DeleteFunc(list, func(m Meta) bool { return m.Job != nil }), err // helpers are listed with their lead
+	}))
+	m.HandleFunc("GET /api/running", api(func(r *http.Request) (any, error) { return s.agents.busy(), nil }))
 	m.HandleFunc("POST /api/sessions", api(func(r *http.Request) (any, error) {
 		in, err := body[Meta](r)
 		if err != nil {
@@ -377,9 +449,7 @@ func (s *Server) handler() http.Handler {
 				return nil, err
 			}
 		}
-		if in.Mode == "" {
-			in.Mode = s.cfg.Mode
-		}
+		in.Mode, in.Dirs, in.Job = cmp.Or(in.Mode, s.cfg.Mode), nil, nil // folders are opened one by one, with a check
 		return s.agents.NewSession(in)
 	}))
 	m.HandleFunc("GET /api/sessions/{id}", api(func(r *http.Request) (any, error) {
@@ -389,6 +459,9 @@ func (s *Server) handler() http.Handler {
 		}
 		sess.Running = s.agents.Running(sess.ID)
 		sess.Pending = s.agents.Pending(sess.ID)
+		for _, m := range sess.Msgs {
+			m.Replay = nil // the page has no use for it
+		}
 		return sess, nil
 	}))
 	m.HandleFunc("PATCH /api/sessions/{id}", api(func(r *http.Request) (any, error) {
@@ -402,7 +475,7 @@ func (s *Server) handler() http.Handler {
 			return nil, err
 		}
 		if in.Mode != nil && !validMode(*in.Mode) {
-			return nil, errors.New("mode must be plan, ask, auto or restricted")
+			return nil, errMode
 		}
 		if in.Choice != nil {
 			if err := in.Choice.check(); err != nil {
@@ -434,18 +507,37 @@ func (s *Server) handler() http.Handler {
 		})
 	}))
 	m.HandleFunc("DELETE /api/sessions/{id}", api(func(r *http.Request) (any, error) {
-		id := r.PathValue("id")
-		if s.agents.Running(id) {
-			return nil, errBusy
-		}
-		return nil, s.store().Archive(id)
+		return nil, s.agents.archive(r.PathValue("id"))
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/send", api(func(r *http.Request) (any, error) {
 		in, err := body[SendReq](r)
 		if err != nil {
 			return nil, err
 		}
-		return nil, s.agents.Send(r.PathValue("id"), in)
+		id := r.PathValue("id")
+		if !in.Wait {
+			return nil, s.agents.Send(id, in)
+		}
+		ended := make(chan error, 1)
+		in.done = func(err error) { ended <- err }
+		if err := s.agents.Send(id, in); err != nil {
+			return nil, err
+		}
+		select {
+		case err = <-ended:
+		case <-r.Context().Done(): // the run goes on; the caller can look at it later or cancel it
+			return nil, r.Context().Err()
+		}
+		res := CLIResult{Session: id, Files: []string{}}
+		if err != nil {
+			res.Error, res.Code = redact(err.Error()), exitError
+		}
+		sess, err := s.store().Load(id)
+		if err != nil {
+			return nil, err
+		}
+		res.sum(sess)
+		return res, nil
 	}))
 	m.HandleFunc("POST /api/sessions/{id}/cancel", api(func(r *http.Request) (any, error) {
 		s.agents.Cancel(r.PathValue("id"))
@@ -508,6 +600,16 @@ func (s *Server) handler() http.Handler {
 		}
 		return s.agents.Budget(r.Context(), in.S, in.SendReq)
 	}))
+	m.HandleFunc("PUT /api/sessions/{id}/plan", api(func(r *http.Request) (any, error) {
+		in, err := body[struct{ Text string }](r)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.store().Load(r.PathValue("id")); err != nil {
+			return nil, err
+		}
+		return nil, s.agents.setPlan(r.PathValue("id"), in.Text)
+	}))
 	m.HandleFunc("PUT /api/sessions/{id}/facts", api(func(r *http.Request) (any, error) {
 		in, err := body[[]Fact](r)
 		if err != nil {
@@ -516,9 +618,12 @@ func (s *Server) handler() http.Handler {
 		return nil, s.store().SetFacts(r.PathValue("id"), in)
 	}))
 	m.HandleFunc("GET /api/search", api(func(r *http.Request) (any, error) { return s.store().Search(r.Context(), r.URL.Query().Get("q")) }))
-	m.HandleFunc("GET /api/archive", api(func(r *http.Request) (any, error) { return s.store().Archived() }))
-	m.HandleFunc("POST /api/archive/{id}/restore", api(func(r *http.Request) (any, error) { return nil, s.store().Restore(r.PathValue("id")) }))
-	m.HandleFunc("DELETE /api/archive/{id}", api(func(r *http.Request) (any, error) { return nil, s.store().Purge(r.PathValue("id")) }))
+	m.HandleFunc("GET /api/archive", api(func(r *http.Request) (any, error) {
+		list, err := s.store().Archived()
+		return slices.DeleteFunc(list, func(m Meta) bool { return m.Job != nil }), err
+	}))
+	m.HandleFunc("POST /api/archive/{id}/restore", api(func(r *http.Request) (any, error) { return nil, s.agents.restore(r.PathValue("id")) }))
+	m.HandleFunc("DELETE /api/archive/{id}", api(func(r *http.Request) (any, error) { return nil, s.agents.purge(r.PathValue("id")) }))
 	m.HandleFunc("GET /api/sessions/{id}/checkpoints", api(func(r *http.Request) (any, error) {
 		sess, err := s.store().Load(r.PathValue("id"))
 		if err != nil {
@@ -577,14 +682,22 @@ func (s *Server) handler() http.Handler {
 		if _, err := s.store().Load(in.To); err != nil {
 			return nil, err
 		}
-		s.agents.Post(in.To, in.Text)
+		s.agents.post(in.To, note{"message from another session", in.Text})
 		return nil, nil
 	}))
 
+	s.agentRoutes(m)
+	s.boardRoutes(m)
 	s.fileRoutes(m)
+	s.procRoutes(m)
+	s.repoRoutes(m)
+	s.outputRoutes(m)
+	s.instructionRoutes(m)
 	s.launchRoutes(m)
 	s.shellRoutes(m)
 	s.endpointRoutes(m)
+	s.vaultRoutes(m)
+	s.providerRoutes(m)
 	s.prefsRoutes(m)
 	s.usageRoutes(m)
 	s.inspectRoutes(m)
@@ -592,13 +705,14 @@ func (s *Server) handler() http.Handler {
 	s.labRoutes(m)
 	s.systemRoutes(m)
 	s.dataRoutes(m)
+	s.skillRoutes(m)
+	s.hookRoutes(m)
+	s.mcpRoutes(m)
+	s.doctorRoutes(m)
+	s.doorRoutes(m)
+	s.channelRoutes(m)
+	s.scheduleRoutes(m)
 
-	m.HandleFunc("GET /api/skills", api(func(r *http.Request) (any, error) {
-		root, err := s.sessionRoot(r.URL.Query().Get("s"))
-		return loadSkills(s.home, root), err
-	}))
-	m.HandleFunc("GET /api/hooks", api(func(r *http.Request) (any, error) { return s.cfg.Hooks, nil }))
-	m.HandleFunc("GET /api/mcp", api(func(r *http.Request) (any, error) { return s.mcp.Status(), nil }))
 	m.HandleFunc("GET /api/memory", api(func(r *http.Request) (any, error) {
 		root, err := s.sessionRoot(r.URL.Query().Get("s"))
 		if err != nil {
@@ -616,22 +730,5 @@ func (s *Server) handler() http.Handler {
 			return strings.Split(strings.TrimRight(lf(in.Text), "\n"), "\n"), nil
 		})
 	}))
-	m.HandleFunc("GET /api/remote", api(func(r *http.Request) (any, error) {
-		if !s.lan {
-			return map[string]any{"enabled": false,
-				"hint": "Restart with --addr 0.0.0.0:" + s.port + " --token <16+ chars> to pair a phone."}, nil
-		}
-		urls := []string{}
-		for _, ip := range lanIPs() {
-			urls = append(urls, "http://"+net.JoinHostPort(ip, s.port)+"/#token="+url.QueryEscape(s.token))
-		}
-		out := map[string]any{"enabled": true, "urls": urls}
-		if len(urls) > 0 {
-			if q, err := qrSVG(urls[0]); err == nil {
-				out["qr"] = q
-			}
-		}
-		return out, nil
-	}))
-	return s.guard(m)
+	return m
 }
